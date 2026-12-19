@@ -20,7 +20,8 @@ Ring communication and portable algorithms are powered by
 
 ## Get started
 
-**iOS** — [Build with Xcode](apps/ios/TESTFLIGHT.md) or [Xcode Cloud](apps/ios/XCODE_CLOUD.md).
+**iOS** · Build with [Xcode](apps/ios/TESTFLIGHT.md) or [Xcode Cloud](apps/ios/XCODE_CLOUD.md).
+For direct iPhone updates, follow the [phone release procedure](apps/ios/PHONE_RELEASE.md).
 
 **Web** — Run locally, then open [localhost:8090](http://127.0.0.1:8090):
 
