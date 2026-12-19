@@ -11,6 +11,7 @@ final class HealthExport: ObservableObject {
     static let shared = HealthExport()
     private static let enabledKey = "health.export.enabled"
     private static let fingerprintKey = "health.export.fp"
+    private static let pending = "|pending"
     private static let syncPrefix = "openoura."
 
     /// RMSSD and SDNN are different measurements. SDKs before iOS 27 do not
@@ -31,7 +32,6 @@ final class HealthExport: ObservableObject {
 
     private let store = HKHealthStore()
     private let queue = DispatchQueue(label: "md.thomas.openoura.health", qos: .utility)
-    private var pushing = false
 
     private init() {
         enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
@@ -52,7 +52,7 @@ final class HealthExport: ObservableObject {
     /// Previously authorized SDNN is queried only to remove this exporter's old
     /// RMSSD records. Do not request new SDNN write access for that cleanup.
     static func reconciliationTypes(canShare: (HKSampleType) -> Bool) -> Set<HKSampleType> {
-        var types = shareTypes
+        var types = shareTypes.filter(canShare)
         if let legacy = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN), canShare(legacy) {
             types.insert(legacy)
         }
@@ -90,17 +90,57 @@ final class HealthExport: ObservableObject {
         }
     }
 
-    func push(_ summary: Summary, force: Bool = false) {
-        guard enabled, summary.error == nil else { return }
+    func push(_ summary: Summary) {
+        push(summary, force: false)
+    }
+
+    private func push(_ summary: Summary, force: Bool) {
+        guard summary.error == nil else { return }
         guard HKHealthStore.isHealthDataAvailable() else { return }
-        let fp = Self.fingerprint(summary)
-        if !force, fp == UserDefaults.standard.string(forKey: Self.fingerprintKey) { return }
-        queue.async { [weak self] in
-            guard let self, !self.pushing else { return }
-            self.pushing = true
-            defer { self.pushing = false }
-            self.authorizeAndWrite(summary, fingerprint: fp)
+        queue.async {
+            let defaults = UserDefaults.standard
+            guard defaults.bool(forKey: Self.enabledKey) else { return }
+            let types = Self.reconciliationTypes(canShare: self.canShare)
+            let fp = Self.exportFingerprint(summary, types: types)
+            if !force, fp == defaults.string(forKey: Self.fingerprintKey) { return }
+            guard DispatchQueue.main.sync(execute: { WorkCoordinator.shared.available }) else { return }
+            self.authorizeAndWrite(summary)
         }
+    }
+
+    func pushInBackground(_ summary: Summary, isActive: @escaping @MainActor () -> Bool) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        return await withCheckedContinuation { completion in
+            let work = DispatchWorkItem {
+                completion.resume(returning: self.saveInBackground(summary, isActive: isActive))
+            }
+            queue.async(execute: work)
+        }
+    }
+
+    private func saveInBackground(_ summary: Summary, isActive: @MainActor () -> Bool) -> Bool {
+        guard DispatchQueue.main.sync(execute: { isActive() }) else { return false }
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: Self.enabledKey) else { return true }
+        guard summary.error == nil, summary.modelErrors.isEmpty, HKHealthStore.isHealthDataAvailable() else { return false }
+        let types = Self.reconciliationTypes(canShare: canShare)
+        guard !types.isDisjoint(with: Self.shareTypes) else { return false }
+        let fp = Self.exportFingerprint(summary, types: types)
+        let last = defaults.string(forKey: Self.fingerprintKey)
+        if fp == last || fp + Self.pending == last { return true }
+
+        // HealthKit accepts saves while locked. Only the foreground can reconcile earlier samples.
+        let changes = Self.backgroundChanges(summary, previous: last, types: types)
+        let samples = Self.samplesToSave(Self.buildSamples(changes, types: types), existing: [])
+        guard defaults.bool(forKey: Self.enabledKey) else { return true }
+        guard DispatchQueue.main.sync(execute: { isActive() }) else { return false }
+        if let error = saveSamples(samples) {
+            dlog("health", "Background export failed. Retry after unlock. \(error)")
+            return false
+        }
+        defaults.set(fp + Self.pending, forKey: Self.fingerprintKey)
+        dlog("health", "Background export submitted \(samples.count) samples.")
+        return true
     }
 
     func removeExportedSamples() {
@@ -138,7 +178,7 @@ final class HealthExport: ObservableObject {
         }
     }
 
-    private func authorizeAndWrite(_ summary: Summary, fingerprint fp: String) {
+    private func authorizeAndWrite(_ summary: Summary) {
         let group = DispatchGroup()
         var authError: Error?
         var authOK = false
@@ -158,10 +198,10 @@ final class HealthExport: ObservableObject {
             return
         }
 
-        let samples = buildSamples(summary)
+        let types = Self.reconciliationTypes(canShare: canShare)
+        let samples = Self.buildSamples(summary, types: types)
         let workouts = plannedWorkouts(summary.workouts)
         dlog("health", "export \(samples.count) samples, \(workouts.count) workouts")
-        let types = Self.reconciliationTypes(canShare: canShare)
         let collect = DispatchGroup()
         let collectionLock = NSLock()
         var ours: [HKObject] = []
@@ -181,42 +221,18 @@ final class HealthExport: ObservableObject {
             DispatchQueue.main.async { self.status = queryError.localizedDescription }
             return
         }
-        // Even a now-empty export must reconcile legacy HRV records.
-        if samples.isEmpty, workouts.isEmpty, ours.isEmpty {
+        let wantedIDs = Set(samples.compactMap(Self.syncID) + workouts.map(\.syncID))
+        let stale = Self.staleSamples(ours, wantedIDs: wantedIDs, summary: summary)
+        if wantedIDs.isEmpty, stale.isEmpty {
             DispatchQueue.main.async { self.status = "Nothing to export. Check Apple Health permissions for Open Oura." }
             return
         }
-
-        let wantedIDs = Set(samples.compactMap(Self.syncID) + workouts.map(\.syncID))
-        let stale = ours.filter { sample in
-            guard let id = Self.syncID(sample) else { return true }
-            return !wantedIDs.contains(id)
-        }
         let existingIDs = Set(ours.compactMap(Self.syncID))
-        let freshSamples = samples.filter {
-            guard let id = Self.syncID($0) else { return true }
-            return !existingIDs.contains(id)
-        }
+        let freshSamples = Self.samplesToSave(samples, existing: ours)
         let freshWorkouts = workouts.filter { !existingIDs.contains($0.syncID) }
 
-        let write = DispatchGroup()
-        var writeError: Error?
-        if !stale.isEmpty {
-            write.enter()
-            store.delete(stale) { _, error in
-                if let error { writeError = error }
-                write.leave()
-            }
-            write.wait()
-        }
-        if writeError == nil, !freshSamples.isEmpty {
-            write.enter()
-            store.save(freshSamples) { _, error in
-                if let error { writeError = error }
-                write.leave()
-            }
-            write.wait()
-        }
+        guard UserDefaults.standard.bool(forKey: Self.enabledKey) else { return }
+        var writeError = saveSamples(freshSamples)
         if writeError == nil {
             for workout in freshWorkouts {
                 if let error = saveWorkout(workout) {
@@ -225,17 +241,86 @@ final class HealthExport: ObservableObject {
                 }
             }
         }
+        if writeError == nil, !stale.isEmpty {
+            guard DispatchQueue.main.sync(execute: { WorkCoordinator.shared.available && self.enabled }),
+                  types.allSatisfy(canShare) else { return }
+            group.enter()
+            store.delete(stale) { _, error in
+                writeError = error
+                group.leave()
+            }
+            group.wait()
+        }
+        if writeError == nil, summary.modelErrors.isEmpty {
+            let fp = Self.exportFingerprint(summary, types: types)
+            UserDefaults.standard.set(fp, forKey: Self.fingerprintKey)
+        }
         let added = freshSamples.count + freshWorkouts.count
         DispatchQueue.main.async {
             if let writeError {
                 self.status = writeError.localizedDescription
                 dlog("health", "export failed: \(writeError)")
             } else {
-                UserDefaults.standard.set(fp, forKey: Self.fingerprintKey)
-                self.status = "Exported \(added) new, removed \(stale.count) stale."
+                self.status = "Apple Health saved \(added) samples. It removed \(stale.count) old samples."
                 dlog("health", self.status)
             }
         }
+    }
+
+    private func saveSamples(_ samples: [HKObject]) -> Error? {
+        guard !samples.isEmpty else { return nil }
+        let group = DispatchGroup()
+        var failure: Error?
+        group.enter()
+        store.save(samples) { success, error in
+            if !success {
+                failure = error ?? NSError(domain: "open_oura", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Apple Health could not save the samples. Try again."])
+            }
+            group.leave()
+        }
+        group.wait()
+        return failure
+    }
+
+    static func staleSamples(_ existing: [HKObject], wantedIDs: Set<String>, summary: Summary) -> [HKObject] {
+        guard summary.error == nil, summary.modelErrors.isEmpty else { return [] }
+        let nights = Dictionary(grouping: summary.nights, by: \.start_ds)
+        return existing.filter { sample in
+            guard let id = syncID(sample), id.hasPrefix(syncPrefix), !wantedIDs.contains(id) else { return false }
+            if sample is HKWorkout { return id.hasPrefix(syncPrefix + "workout.") && summary.analysis_digest != nil }
+            if id.hasPrefix(syncPrefix + "sleep.") {
+                let parts = id.split(separator: ".")
+                guard let stage = sample as? HKCategorySample, parts.count == 5, let start = Int64(parts[2]),
+                      let matches = nights[start], matches.count == 1, let night = matches.first,
+                      night.stagingComplete, night.hasHypnogram,
+                      let (from, to) = nightInterval(night),
+                      stage.startDate >= from, stage.endDate <= to else { return false }
+                return wantedIDs.contains(syncPrefix + "sleep.inbed.\(start)")
+            }
+            return (sample as? HKQuantitySample)?.quantityType.identifier == HKQuantityTypeIdentifier.heartRateVariabilitySDNN.rawValue
+                && id.hasPrefix(syncPrefix + "hrv.")
+        }
+    }
+
+    static func samplesToSave(_ samples: [HKObject], existing: [HKObject]) -> [HKObject] {
+        var saved: [String: HKObject] = [:]
+        for sample in existing {
+            if let id = syncID(sample) { saved[id] = sample }
+        }
+        var pending: [String: HKObject] = [:]
+        for sample in samples {
+            guard let id = syncID(sample) else { continue }
+            if let old = pending[id] ?? saved[id] {
+                guard let newValue = sample as? HKQuantitySample, let oldValue = old as? HKQuantitySample,
+                      newValue.quantityType == oldValue.quantityType,
+                      let version = sample.metadata?[HKMetadataKeySyncVersion] as? Int,
+                      version > (old.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1),
+                      newValue.quantity.compare(oldValue.quantity) == .orderedDescending else { continue }
+            }
+            pending[id] = sample
+        }
+        return Array(pending.values)
     }
 
     private func allOurs(_ type: HKSampleType, completion: @escaping ([HKObject], Error?) -> Void) {
@@ -249,27 +334,48 @@ final class HealthExport: ObservableObject {
         store.execute(query)
     }
 
+    private static func nightFingerprint(_ night: NightRow) -> String {
+        let stages = night.hypnogram ?? []
+        return "n\(night.start_ds ?? 0):\(stages.count):\(stages.reduce(0, +)):\(night.hrv_ms ?? 0):\(night.rhr ?? 0)"
+    }
+
+    private static func dailyFingerprint(_ day: String, _ stat: DailyStat) -> String {
+        "d\(day):\(stat.steps ?? 0):\(stat.active_kcal ?? 0):\(stat.distance_m ?? 0)"
+    }
+
     static func fingerprint(_ s: Summary) -> String {
         // Force one reconciliation after upgrading from the mislabeled SDNN
         // writer, and another when the OS first supports the proper RMSSD type.
         var parts = ["hrv-rmssd-v1:\(ringHRVType?.identifier ?? "unavailable")"]
         parts.append(contentsOf: s.workouts.filter { $0.isWorkout >= 0.5 }.map(\.id).sorted())
-        for n in s.nights {
-            let st = n.hypnogram ?? []
-            parts.append("n\(n.start_ds ?? 0):\(st.count):\(st.reduce(0, +)):\(n.hrv_ms ?? 0):\(n.rhr ?? 0)")
-        }
+        parts.append(contentsOf: s.nights.map(nightFingerprint))
         for day in s.activity_daily.keys.sorted() {
-            let st = s.activity_daily[day]!
-            parts.append("d\(day):\(st.steps ?? 0):\(st.active_kcal ?? 0):\(st.distance_m ?? 0)")
+            parts.append(dailyFingerprint(day, s.activity_daily[day]!))
         }
         return parts.joined(separator: "|")
     }
 
-    private func buildSamples(_ s: Summary) -> [HKObject] {
+    private static func permissions(_ types: Set<HKSampleType>) -> String {
+        types.map(\.identifier).sorted().joined(separator: ",") + "|"
+    }
+
+    static func exportFingerprint(_ summary: Summary, types: Set<HKSampleType>) -> String {
+        permissions(types) + fingerprint(summary)
+    }
+
+    static func backgroundChanges(_ summary: Summary, previous: String?, types: Set<HKSampleType>) -> Summary {
+        guard let previous, previous.hasPrefix(permissions(types)) else { return summary }
+        let saved = Set(previous.split(separator: "|").map(String.init))
+        var changes = Summary(nights: summary.nights.filter { !saved.contains(nightFingerprint($0)) })
+        changes.activity_daily = summary.activity_daily.filter { !saved.contains(dailyFingerprint($0.key, $0.value)) }
+        return changes
+    }
+
+    static func buildSamples(_ s: Summary, types: Set<HKSampleType>) -> [HKObject] {
         var out: [HKObject] = []
-        for night in s.nights { out.append(contentsOf: sleepSamples(night)) }
-        for night in s.nights { out.append(contentsOf: Self.heartSamples(night, canShare: canShare)) }
-        out.append(contentsOf: dailySamples(s.activity_daily))
+        for night in s.nights { out.append(contentsOf: sleepSamples(night, canShare: types.contains)) }
+        for night in s.nights { out.append(contentsOf: heartSamples(night, canShare: types.contains)) }
+        out.append(contentsOf: dailySamples(s.activity_daily, canShare: types.contains))
         return out
     }
 
@@ -331,7 +437,7 @@ final class HealthExport: ObservableObject {
         return result
     }
 
-    private func sleepSamples(_ night: NightRow) -> [HKObject] {
+    private static func sleepSamples(_ night: NightRow, canShare: (HKSampleType) -> Bool) -> [HKObject] {
         guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
               canShare(type),
               let (start, end) = Self.nightInterval(night) else { return [] }
@@ -400,7 +506,7 @@ final class HealthExport: ObservableObject {
         return out
     }
 
-    private func dailySamples(_ daily: [String: DailyStat]) -> [HKObject] {
+    private static func dailySamples(_ daily: [String: DailyStat], canShare: (HKSampleType) -> Bool) -> [HKObject] {
         var out: [HKObject] = []
         let cal = Calendar.current
         let dayFmt = DateFormatter()
@@ -414,22 +520,29 @@ final class HealthExport: ObservableObject {
                let steps = st.steps, steps > 0 {
                 let q = HKQuantity(unit: .count(), doubleValue: steps)
                 out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: Self.meta("steps.\(day)")))
+                                            metadata: dailyMetadata("steps.\(day)", total: steps)))
             }
             if let type = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned), canShare(type),
                let kcal = st.active_kcal, kcal > 0 {
                 let q = HKQuantity(unit: .kilocalorie(), doubleValue: kcal)
                 out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: Self.meta("kcal.\(day)")))
+                                            metadata: dailyMetadata("kcal.\(day)", total: kcal)))
             }
             if let type = HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning), canShare(type),
                let metres = st.distance_m, metres > 0 {
                 let q = HKQuantity(unit: .meter(), doubleValue: metres)
                 out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: Self.meta("dist.\(day)")))
+                                            metadata: dailyMetadata("dist.\(day)", total: metres)))
             }
         }
         return out
+    }
+
+    private static func dailyMetadata(_ id: String, total: Double) -> [String: Any] {
+        // A lower partial total must not replace a higher total while the phone is locked.
+        var metadata = meta(id)
+        metadata[HKMetadataKeySyncVersion] = max(1, Int((total * 1000).rounded()))
+        return metadata
     }
 
     private func canShare(_ type: HKSampleType) -> Bool {

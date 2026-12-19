@@ -53,4 +53,86 @@ final class HealthExportTests: XCTestCase {
         XCTAssertNotEqual(HealthExport.fingerprint(Summary()), "")
         XCTAssertEqual(HealthExport.fingerprint(Summary()), HealthExport.fingerprint(Summary()))
     }
+
+    func testBackgroundChangesExcludeSavedNightsAndDays() throws {
+        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        let types: Set<HKSampleType> = [steps, sleep]
+        let night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        var saved = Summary(nights: [night])
+        saved.activity_daily["2026-10-10"] = DailyStat(steps: 700)
+        let fingerprint = HealthExport.exportFingerprint(saved, types: types)
+        var next = saved
+        next.activity_daily["2026-10-11"] = DailyStat(steps: 300)
+        let delta = HealthExport.backgroundChanges(next, previous: fingerprint, types: types)
+        XCTAssertTrue(delta.nights.isEmpty)
+        XCTAssertEqual(Array(delta.activity_daily.keys), ["2026-10-11"])
+        XCTAssertEqual(HealthExport.buildSamples(delta, types: types).count, 1)
+
+        let repeated = HealthExport.backgroundChanges(saved, previous: fingerprint + "|pending", types: types)
+        XCTAssertTrue(HealthExport.buildSamples(repeated, types: types).isEmpty)
+    }
+
+    func testNewPermissionExportsUnchangedDataOnlyForAllowedTypes() throws {
+        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
+        let energy = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .activeEnergyBurned))
+        var summary = Summary()
+        summary.activity_daily["2026-10-10"] = DailyStat(active_kcal: 125, steps: 700)
+        let previous = HealthExport.exportFingerprint(summary, types: [energy])
+        let changes = HealthExport.backgroundChanges(summary, previous: previous, types: [steps])
+        let samples = HealthExport.buildSamples(changes, types: [steps])
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual((samples.first as? HKQuantitySample)?.quantityType, steps)
+        XCTAssertTrue(HealthExport.buildSamples(summary, types: []).isEmpty)
+        XCTAssertTrue(HealthExport.reconciliationTypes(canShare: { _ in false }).isEmpty)
+    }
+
+    func testDailyStepIncreaseUpdatesOneRecordAndIgnoresRetries() throws {
+        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
+        func stepSample(_ value: Double) throws -> HKObject {
+            var summary = Summary()
+            summary.activity_daily["2026-10-10"] = DailyStat(steps: value)
+            return try XCTUnwrap(HealthExport.buildSamples(summary, types: [steps]).first)
+        }
+        let first = try stepSample(700)
+        let later = try stepSample(800)
+        let repeatLater = try stepSample(800)
+        for sample in [first, later, repeatLater] {
+            XCTAssertEqual(sample.metadata?[HKMetadataKeySyncIdentifier] as? String, "openoura.steps.2026-10-10")
+        }
+        let oldVersion = try XCTUnwrap(first.metadata?[HKMetadataKeySyncVersion] as? Int)
+        let newVersion = try XCTUnwrap(later.metadata?[HKMetadataKeySyncVersion] as? Int)
+        XCTAssertGreaterThan(newVersion, oldVersion)
+        XCTAssertEqual(HealthExport.samplesToSave([later, repeatLater], existing: [first]).map(\.uuid), [later.uuid])
+        XCTAssertTrue(HealthExport.samplesToSave([first, repeatLater], existing: [later]).isEmpty)
+    }
+
+    func testCancelledJobCannotStartAQueuedHealthExport() async {
+        let success = await HealthExport.shared.pushInBackground(Summary()) { false }
+        XCTAssertFalse(success)
+    }
+
+    func testIncompleteSummaryCannotRemoveSavedSleepStages() throws {
+        let type = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        night.stages = [1, 2]
+        let saved = HealthExport.buildSamples(Summary(nights: [night]), types: [type])
+        XCTAssertEqual(saved.count, 3)
+        let wanted: Set<String> = ["openoura.sleep.inbed.100", "openoura.sleep.100.0.2"]
+        func stale(_ summary: Summary) -> [HKObject] {
+            HealthExport.staleSamples(saved, wantedIDs: wanted, summary: summary)
+        }
+        XCTAssertTrue(stale(Summary()).isEmpty)
+        night.stages = [1, 0]
+        XCTAssertTrue(stale(Summary(nights: [night])).isEmpty)
+        night.stages = [1, 1]
+        var full = Summary(nights: [night])
+        XCTAssertEqual(stale(full).count, 2)
+        var other = night
+        other.ymd = "2026-10-12"
+        XCTAssertTrue(stale(Summary(nights: [other])).isEmpty)
+        XCTAssertTrue(stale(Summary(nights: [night, other])).isEmpty)
+        full.modelErrors = ["Missing sleep data"]
+        XCTAssertTrue(stale(full).isEmpty)
+    }
 }

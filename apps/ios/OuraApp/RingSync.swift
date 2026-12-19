@@ -238,25 +238,38 @@ enum DB {
 
 /// The ring auth key (exported from the desktop client) kept in the Keychain.
 enum Keychain {
-    private static let account = "ring-auth-key"
-    static func saveKey(_ hex: String) {
-        let data = Data(hex.utf8)
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = data
-        SecItemAdd(add as CFDictionary, nil)
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrAccount as String: "ring-auth-key"
+    ]
+
+    static func accessibility(background: Bool) -> CFString {
+        background ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleWhenUnlocked
     }
+
+    static func setBackgroundAccess(_ enabled: Bool) -> OSStatus {
+        let attributes = [kSecAttrAccessible as String: accessibility(background: enabled)]
+        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    @MainActor static func saveKey(_ hex: String) -> OSStatus {
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(hex.utf8),
+            kSecAttrAccessible as String: accessibility(background: BackgroundRingSync.shared.enabled)
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status }
+        return SecItemAdd(query.merging(attributes) { _, value in value } as CFDictionary, nil)
+    }
+
     static func clearKey() {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
-                       kSecAttrAccount as String: account] as CFDictionary)
+        SecItemDelete(query as CFDictionary)
     }
+
     static func loadKey() -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrAccount as String: account,
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
               let data = out as? Data, let s = String(data: data, encoding: .utf8) else { return nil }
@@ -309,6 +322,21 @@ final class SyncProgressBridge: SyncProgressListener, @unchecked Sendable {
 /// Orchestrates a sync and exposes progress to the UI.
 @MainActor
 final class RingSync: ObservableObject {
+    static let shared = RingSync()
+
+    enum Source: String {
+        case manual, automatic, resume, background
+
+        var attempts: Int {
+            switch self {
+            case .manual: return 6
+            case .resume: return 3
+            case .automatic, .background: return 1
+            }
+        }
+    }
+
+    private(set) var backgroundRun = false
     @Published var status: String = ""
     @Published var busy = false
     @Published private(set) var exportStatus: String?
@@ -363,7 +391,7 @@ final class RingSync: ObservableObject {
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
             lifecycleObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, self.busy else { return }
+                    guard let self, self.busy, !self.backgroundRun else { return }
                     WorkCoordinator.shared.beginCleanup()
                     self.pause()
                 }
@@ -377,28 +405,31 @@ final class RingSync: ObservableObject {
         lastSuccessfulSyncAt.map { Date().timeIntervalSince($0) < Self.automaticSyncCooldown } ?? false
     }
 
+    static func shouldSync(now: Date, lastSuccess: Date?, lastAttempt: Date?, paused: Bool,
+                           incomplete: Bool, scheduled: Bool) -> Bool {
+        if scheduled { return true }
+        if !incomplete, let lastSuccess, now.timeIntervalSince(lastSuccess) < automaticSyncCooldown { return false }
+        if !paused, let lastAttempt, now.timeIntervalSince(lastAttempt) < 60 { return false }
+        return true
+    }
+
     /// Opportunistic refresh used at launch and when returning to the app. It never
     /// prompts for a key. Normally a timid single attempt behind a cooldown — but
     /// when the last sync was interrupted mid-drain, the checkpointed cursor means
     /// data is sitting half-transferred on the ring, so resume eagerly with the
     /// retry loop instead of silently giving up.
-    func syncAutomaticallyIfNeeded(now: Date = Date()) async -> SyncReport? {
-        guard WorkCoordinator.shared.available, !busy, let key = Keychain.loadKey() else { return nil }
+    func syncAutomaticallyIfNeeded() async -> SyncReport? {
+        guard WorkCoordinator.shared.available else { return nil }
+        let scheduled = BackgroundRingSync.shared.due
+        BackgroundRingSync.shared.prepare()
+        guard !busy, let key = Keychain.loadKey() else { return nil }
+        let now = Date()
         let resuming = hasIncompleteSync
-        if !resuming,
-           let successful = lastSuccessfulSyncAt,
-           now.timeIntervalSince(successful) < Self.automaticSyncCooldown {
-            return nil
-        }
-        // A failed scan should not immediately restart because scenePhase bounced.
-        if !paused, let attempted = lastAutomaticAttemptAt, now.timeIntervalSince(attempted) < 60 {
-            return nil
-        }
+        guard Self.shouldSync(now: now, lastSuccess: lastSuccessfulSyncAt, lastAttempt: lastAutomaticAttemptAt,
+                              paused: paused, incomplete: resuming, scheduled: scheduled) else { return nil }
         lastAutomaticAttemptAt = now
         if resuming { status = "Resuming sync…" }
-        return await run(keyHex: key,
-                         maxAttempts: resuming ? 3 : 1,
-                         source: resuming ? "resume" : "automatic")
+        return await run(keyHex: key, source: resuming ? .resume : .automatic)
     }
 
     func resetLocalDatabase() async -> Bool {
@@ -514,7 +545,7 @@ final class RingSync: ObservableObject {
 
         dlog("reset", "start — target \(confirmSerial)")
         status = "looking for \(confirmSerial)…"
-        let t = BLETransport(nameContains: "Oura", preferredPeripheralID: preferredPeripheralID)
+        let t = BLETransport(preferredPeripheralID: preferredPeripheralID, excludedPeripheralIDs: [], background: false)
         transport = t
         do {
             try await t.connect()
@@ -536,6 +567,7 @@ final class RingSync: ObservableObject {
         do {
             let serial = try await s.factoryReset(keyHex: keyHex, confirmSerial: confirmSerial)
             Keychain.clearKey()
+            BackgroundRingSync.shared.cancel()
             UserDefaults.standard.removeObject(forKey: Self.preferredPeripheralKey)
             lastReport = nil
             dlog("reset", "wiped \(serial)")
@@ -578,7 +610,7 @@ final class RingSync: ObservableObject {
 
         dlog("pair", "start — scanning for a reset ring")
         status = "looking for a ring on its charger…"
-        let t = BLETransport(nameContains: "Oura")
+        let t = BLETransport(preferredPeripheralID: nil, excludedPeripheralIDs: [], background: false)
         transport = t
         do {
             try await t.connect()
@@ -605,9 +637,14 @@ final class RingSync: ObservableObject {
             let report = try await s.pair(existingKeyHex: existingKeyHex)
             // Persist BEFORE anything else can fail: the ring now holds this key and
             // will not hand it back.
-            Keychain.saveKey(report.keyHex)
+            let saved = Keychain.saveKey(report.keyHex)
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
+            guard saved == errSecSuccess else {
+                status = "Paired, but this iPhone could not save the key. Copy the key now."
+                return report.keyHex
+            }
+            BackgroundRingSync.shared.prepare()
             dlog("pair", "paired \(report.serial) minted=\(report.minted)")
             status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
             return report.keyHex
@@ -619,8 +656,10 @@ final class RingSync: ObservableObject {
     }
 
     @discardableResult
-    func run(keyHex: String, maxAttempts: Int = 6, source: String = "manual") async -> SyncReport? {
+    func run(keyHex: String, source: Source) async -> SyncReport? {
         guard !busy else { return nil }
+        let background = source == .background
+        if background && preferredPeripheralID == nil { return nil }
         connectionIssue = nil
         lastReport = nil   // clear any prior success so a failed retry isn't read as one
         lastProgressBytes = nil
@@ -634,20 +673,35 @@ final class RingSync: ObservableObject {
             status = "key must be 32 hex characters"
             return nil
         }
-        guard WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
+        guard background || WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
         busy = true
+        backgroundRun = background
         paused = false
-        WorkCoordinator.shared.invalidateAnalysis()
-        await WorkGate.shared.acquire()
-        defer { Task { await WorkGate.shared.release() }; WorkCoordinator.shared.endCleanup() }
-        guard !paused, WorkCoordinator.shared.available else { busy = false; return nil }
+        defer {
+            busy = false
+            backgroundRun = false
+        }
+        if background {
+            guard await WorkGate.shared.tryAcquire() else { return nil }
+        } else {
+            WorkCoordinator.shared.invalidateAnalysis()
+            await WorkGate.shared.acquire()
+        }
+        let report = await transfer(key: key, source: source)
+        await WorkGate.shared.release()
+        if !background { WorkCoordinator.shared.endCleanup() }
+        return report
+    }
+
+    private func transfer(key: String, source: Source) async -> SyncReport? {
+        let background = source == .background
+        guard !paused, !Task.isCancelled, background || WorkCoordinator.shared.available else { return nil }
         markedIncompleteThisRun = false
         // A multi-hour first sync must not die because the screen locked; SyncView
         // refreshes this when the app becomes active again.
-        IdleTimerLock.acquire("ring-sync")
+        if !background { IdleTimerLock.acquire("ring-sync") }
         defer {
-            busy = false
-            IdleTimerLock.release("ring-sync")
+            if !background { IdleTimerLock.release("ring-sync") }
             pump?.cancel()
             pump = nil
             // release the ring's single BLE link — holding it after the sync would
@@ -661,12 +715,15 @@ final class RingSync: ObservableObject {
         // The drain checkpoints its cursor after every batch, so each retry RESUMES
         // where the link dropped rather than starting over — reconnect-and-retry is
         // safe and cheap. Retries cover both connect failures and mid-sync drops.
-        var connectedDuringRun = source == "resume"
+        var connectedDuringRun = source == .resume
         var excludedPeripherals = Set<UUID>()
         var attempt = 1
-        var totalBudget = max(1, maxAttempts)
+        var totalBudget = source.attempts
         while attempt <= totalBudget {
-            if paused || Task.isCancelled || !WorkCoordinator.shared.available { status = "Sync paused. Return to the app to resume."; return nil }
+            if paused || Task.isCancelled || (!background && !WorkCoordinator.shared.available) {
+                status = "Sync paused. Return to the app to resume."
+                return nil
+            }
             attemptID = UUID().uuidString
             dlog("sync", "attempt=\(attempt) id=\(attemptID) run=\(runID)")
             if attempt > 1 {
@@ -682,12 +739,10 @@ final class RingSync: ObservableObject {
             if excludedPeripherals.isEmpty {
                 status = attempt == 1 ? "Looking for your ring nearby…" : "Looking for your ring again (attempt \(attempt)/\(totalBudget))…"
             }
-            dlog("sync", "connecting; scanning for the Oura service (name filter 'Oura')…")
             // fresh transport + session per attempt: the previous link is dead and
             // BLETransport's notification stream is per-connection.
-            let t = BLETransport(nameContains: "Oura",
-                                 preferredPeripheralID: preferredPeripheralID,
-                                 excludedPeripheralIDs: excludedPeripherals)
+            let t = BLETransport(preferredPeripheralID: preferredPeripheralID,
+                                 excludedPeripheralIDs: excludedPeripherals, background: background)
             transport = t
             do {
                 try await t.connect()
@@ -719,6 +774,7 @@ final class RingSync: ObservableObject {
                 attempt += 1
                 continue
             }
+            guard !paused, !Task.isCancelled else { return nil }
             connectedDuringRun = true
             dlog("sync", "BLE link ready; creating RingSession + inbound-frame pump")
 
@@ -738,8 +794,8 @@ final class RingSync: ObservableObject {
                 let expectedAttempt = attemptID
                 let progress = SyncProgressBridge { [weak self] stage, bytesLeft, events in
                     guard self?.attemptID == expectedAttempt, self?.busy == true, self?.paused == false else { return }
-                    if stage == "setup" {
-                        Keychain.saveKey(key)
+                    if stage == "setup", source == .manual {
+                        self?.saveManualKey(key)
                     }
                     if events > 0 {
                         self?.rememberPeripheral(t.connectedPeripheralID)
@@ -747,7 +803,7 @@ final class RingSync: ObservableObject {
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
                 let report = try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
-                Keychain.saveKey(key)
+                if source == .manual { saveManualKey(key) }
                 rememberSerial(report.serial)
                 rememberPeripheral(t.connectedPeripheralID)
 
@@ -757,6 +813,7 @@ final class RingSync: ObservableObject {
                 UserDefaults.standard.set(completedAt.timeIntervalSince1970,
                                           forKey: Self.lastSuccessfulSyncKey)
                 clearIncompleteSync()
+                if !background { BackgroundRingSync.shared.prepare() }
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
                 status = "Sync complete."
                 return report
@@ -773,6 +830,7 @@ final class RingSync: ObservableObject {
                 pump?.cancel()
                 pump = nil
                 t.disconnect() // release the (possibly half-dead) link before retrying
+                if background { return nil }
                 if Self.isAuthenticationFailure(error) {
                     if let badID = t.connectedPeripheralID,
                        excludedPeripherals.count < 2,
@@ -798,6 +856,14 @@ final class RingSync: ObservableObject {
         }
         dlog("sync", "failed run=\(runID) attempts=\(totalBudget) reason=\(status)")
         return nil
+    }
+
+    private func saveManualKey(_ key: String) {
+        let result = Keychain.saveKey(key)
+        if result != errSecSuccess {
+            connectionIssue = "Could not save your key. Keep a copy and try again."
+            dlog("sync", "Could not save the pairing key. Keychain status \(result).")
+        }
     }
 
     /// Render Rust-side progress into the status line.

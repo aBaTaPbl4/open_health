@@ -6,6 +6,11 @@ actor WorkGate {
     static let shared = WorkGate()
     private var held = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    func tryAcquire() -> Bool {
+        guard !held else { return false }
+        held = true
+        return true
+    }
     func acquire() async {
         if !held { held = true; return }
         await withCheckedContinuation { waiters.append($0) }

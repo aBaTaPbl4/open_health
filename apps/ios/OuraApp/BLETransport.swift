@@ -72,6 +72,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private var writeChar: CBCharacteristic?
     private let nameContains: String
     private let preferredPeripheralID: UUID?
+    private let background: Bool
     private let excludedPeripheralIDs: Set<UUID>
     private var scanStartedAt: Date?
 
@@ -110,10 +111,9 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     // of the continuations so a success and a timeout can't both resume one (a crash).
     private let lock = NSLock()
 
-    init(nameContains: String = "Oura",
-         preferredPeripheralID: UUID? = nil,
-         excludedPeripheralIDs: Set<UUID> = []) {
-        self.nameContains = nameContains
+    init(preferredPeripheralID: UUID?, excludedPeripheralIDs: Set<UUID>, background: Bool) {
+        self.nameContains = "Oura"
+        self.background = background
         self.preferredPeripheralID = preferredPeripheralID
         self.excludedPeripheralIDs = excludedPeripheralIDs
         super.init()
@@ -131,7 +131,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     /// The default budget mirrors the desktop client, which allows 25 s of scanning
     /// plus 30 s for connect + discovery: a worn ring advertises in low-power mode
     /// only intermittently, so 20 s of scan alone was routinely not enough.
-    func connect(timeout: TimeInterval = 50) async throws {
+    func connect() async throws {
+        let timeout: TimeInterval = background ? 15 : 50
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -174,6 +175,19 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     }
 
     private func startScan() {
+        guard peripheral == nil else { return }
+        if background {
+            guard let id = preferredPeripheralID else {
+                finishConnect(.failure(BLEError.notFound))
+                return
+            }
+            if let known = central.retrievePeripherals(withIdentifiers: [id]).first {
+                connectToRing(known)
+            } else {
+                central.scanForPeripherals(withServices: [RingUUID.service], options: nil)
+            }
+            return
+        }
         scanStartedAt = Date()
         lock.lock(); stage = "scanning; no ring advertisement seen yet"; lock.unlock()
         dlog("ble", "scanning (unfiltered, allow duplicates); matching service \(RingUUID.service)")
@@ -250,6 +264,10 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         // callback queued just past the timeout) — don't start a stray connection.
         lock.lock(); let active = connectCont != nil; lock.unlock()
         guard active, !closed, self.peripheral == nil else { return }
+        if background {
+            if peripheral.identifier == preferredPeripheralID { connectToRing(peripheral) }
+            return
+        }
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? ""
         let advServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
@@ -315,8 +333,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             return
         }
         guard self.peripheral == nil else { return }
+        dlog("ble", "ring matched rssi=\(RSSI) otherDevices=\(otherDevices.count)")
+        connectToRing(peripheral)
+    }
+
+    private func connectToRing(_ peripheral: CBPeripheral) {
         central.stopScan()
-        dlog("ble", "ring matched id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) otherDevices=\(otherDevices.count); connecting")
         lock.lock()
         stage = "GATT-connecting to the discovered ring"
         _connectedPeripheralID = peripheral.identifier

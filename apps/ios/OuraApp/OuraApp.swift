@@ -420,7 +420,7 @@ struct SyncView: View {
                 Button {
                     keyFocused = false
                     Task {
-                        if let report = await ring.run(keyHex: key) { onSynced(report) }
+                        if let report = await ring.run(keyHex: key, source: .manual) { onSynced(report) }
                     }
                 } label: {
                     HStack(spacing: 10) {
@@ -813,7 +813,8 @@ struct RootView: View {
     @State private var isRefreshingSummary = false
     @State private var automaticSyncRequested = false
     @State private var reloadPending = false
-    @StateObject private var ring = RingSync()
+    @ObservedObject private var ring = RingSync.shared
+    @ObservedObject private var refresh = BackgroundRingSync.shared
     @StateObject private var modelProgress = ModelProgress()
     private func f(_ v: Double?, _ fallback: String = "–") -> String {
         v.map { "\(Int($0))" } ?? fallback
@@ -871,6 +872,14 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             requestAutomaticSync()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            if refresh.due { requestAutomaticSync() } else { refresh.prepare() }
+        }
+        .task(id: scenePhase == .active ? refresh.next : nil) {
+            guard scenePhase == .active, let date = refresh.next else { return }
+            do { try await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow))) } catch { return }
+            if refresh.due { requestAutomaticSync() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -1274,6 +1283,9 @@ struct BuildStamp: View {
 
 @main
 struct OuraApp: App {
-    init() { DiagStore.shared.bootstrap() }
+    init() {
+        DiagStore.shared.bootstrap()
+        BackgroundRingSync.shared.register()
+    }
     var body: some Scene { WindowGroup { RootView() } }
 }

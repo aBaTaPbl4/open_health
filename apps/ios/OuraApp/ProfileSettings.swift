@@ -98,6 +98,7 @@ struct ProfileSettingsView: View {
     @State private var importing = false
     @State private var message: String?
     @ObservedObject private var health = HealthExport.shared
+    @ObservedObject private var refresh = BackgroundRingSync.shared
     let onSaved: () -> Void
 
     init(profile: Profile?, onSaved: @escaping () -> Void) {
@@ -152,6 +153,25 @@ struct ProfileSettingsView: View {
                     }
                     .disabled(importing)
                     if let message { Text(message).font(.footnote).foregroundStyle(Obs.ink2) }
+                }
+
+                Section {
+                    Toggle("Background sync", isOn: Binding(
+                        get: { refresh.enabled }, set: { refresh.setEnabled($0) }
+                    ))
+                    if let issue = refresh.issue {
+                        Text(issue).font(.footnote)
+                    }
+                    if refresh.enabled, let next = refresh.next {
+                        LabeledContent("Next attempt after", value: next.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    if let last = refresh.lastSuccess {
+                        LabeledContent("Last background sync", value: last.formatted(date: .abbreviated, time: .shortened))
+                    }
+                } header: {
+                    Text("Ring sync")
+                } footer: {
+                    Text("Open Oura requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. After the first unlock, Open Oura can use the pairing key while this iPhone is locked.")
                 }
 
                 Section {

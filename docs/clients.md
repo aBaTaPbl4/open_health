@@ -138,6 +138,25 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ## Known gaps
 
+### Background sync on iOS
+
+```mermaid
+flowchart LR
+    A[iOS grants background time] --> B[Sync the paired ring]
+    B --> C[Update Apple Health if enabled]
+```
+
+The iOS app keeps background sync off by default. In your profile, enable **Ring sync > Background sync**.
+After the first unlock, the app can use the pairing key while the phone is locked.
+To export data, enable **Write ring data to Apple Health** and grant access to the data types you want.
+
+The iOS app requests background refresh at 00:00, 06:00, 12:00 and 18:00 local time.
+iOS can delay or skip a request. Each request uses the next local time, even after a delay.
+The app also checks the ring when you open it. Manual sync remains available.
+
+To enable background sync by default in a personal build, set `OPEN_OURA_BACKGROUND_SYNC` to `YES` in Xcode.
+The app keeps the user's choice if they change this setting in their profile.
+
 ### Web-only, not on the native clients
 
 - **Advanced & debugging**: on-ring feature toggles (`/api/feature`) and the per-type
