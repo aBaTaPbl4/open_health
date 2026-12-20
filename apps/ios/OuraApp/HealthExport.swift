@@ -14,6 +14,7 @@ final class HealthExport: ObservableObject {
     private static let fingerprintKey = "health.export.fp"
     private static let pending = "|pending"
     private static let syncPrefix = "openoura."
+    private static let sleepCaptureKey = "OpenOuraSleepCapture"
 
     /// RMSSD and SDNN are different measurements. SDKs before iOS 27 do not
     /// declare RMSSD, so resolve the public constant only on supporting systems.
@@ -313,8 +314,11 @@ final class HealthExport: ObservableObject {
                 guard let stage = sample as? HKCategorySample, parts.count == 5, let start = Int64(parts[2]),
                       let matches = nights[start], matches.count == 1, let night = matches.first,
                       night.stagingComplete, night.hasHypnogram,
-                      let (from, to) = nightInterval(night),
-                      stage.startDate >= from, stage.endDate <= to else { return false }
+                      let (from, to) = nightInterval(night) else { return false }
+                if stage.startDate < from || stage.endDate > to {
+                    guard let capture = stage.metadata?[sleepCaptureKey] as? String,
+                          capture == sleepCapture(night) else { return false }
+                }
                 return wantedIDs.contains(syncPrefix + "sleep.inbed.\(start)")
             }
             return (sample as? HKQuantitySample)?.quantityType.identifier == HKQuantityTypeIdentifier.heartRateVariabilitySDNN.rawValue
@@ -335,8 +339,11 @@ final class HealthExport: ObservableObject {
                    stage.categoryType.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue,
                    prior.categoryType == stage.categoryType {
                     // Reuse the identifier when a later analysis corrects the same interval.
-                    guard stage.value != prior.value || stage.startDate != prior.startDate || stage.endDate != prior.endDate,
-                          stage.startDate < prior.endDate, prior.startDate < stage.endDate else { continue }
+                    guard stage.value != prior.value || stage.startDate != prior.startDate || stage.endDate != prior.endDate else { continue }
+                    if stage.startDate >= prior.endDate || prior.startDate >= stage.endDate {
+                        guard let capture = prior.metadata?[sleepCaptureKey] as? String,
+                              capture == stage.metadata?[sleepCaptureKey] as? String else { continue }
+                    }
                     var metadata = stage.metadata ?? [:]
                     metadata[HKMetadataKeySyncVersion] = (prior.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1) + 1
                     pending[id] = HKCategorySample(type: stage.categoryType, value: stage.value,
@@ -367,7 +374,7 @@ final class HealthExport: ObservableObject {
 
     private static func nightFingerprint(_ night: NightRow) -> String {
         var digest = SHA256()
-        let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0)"
+        let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0):\(night.isRest)"
         digest.update(data: Data(bounds.utf8))
         digest.update(data: Data((night.hypnogram ?? []).map { UInt8(clamping: $0) }))
         for packet in night.spo2_packets ?? [] {
@@ -502,17 +509,28 @@ final class HealthExport: ObservableObject {
         return result
     }
 
+    private static func sleepCapture(_ night: NightRow) -> String? {
+        guard let raw = night.raw_start_ds ?? night.start_ds, let captured = night.captured_unix else { return nil }
+        return "\(raw).\(captured)"
+    }
+
     private static func sleepSamples(_ night: NightRow, canShare: (HKSampleType) -> Bool) -> [HKObject] {
-        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+        guard !night.isRest, let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
               canShare(type),
               let (start, end) = Self.nightInterval(night) else { return [] }
         var out: [HKObject] = []
         let key = "\(night.start_ds ?? 0)"
+        func sleepMetadata(_ id: String) -> [String: Any] {
+            var values = meta(id)
+            values[sleepCaptureKey] = sleepCapture(night)
+            return values
+        }
         out.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
-                                    start: start, end: end, metadata: Self.meta("sleep.inbed.\(key)")))
+                                    start: start, end: end, metadata: sleepMetadata("sleep.inbed.\(key)")))
         guard let stages = night.hypnogram, stages.count > 1 else { return out }
-        let origin = night.stages_t0_unix.map { Date(timeIntervalSince1970: $0) } ?? start
-        let epoch = night.stages_t0_unix == nil ? end.timeIntervalSince(start) / Double(stages.count) : 30
+        let grid = night.stageGrid(duration: end.timeIntervalSince(start))
+        let origin = start.addingTimeInterval(grid.offset)
+        let epoch = grid.step
         var i = 0
         while i < stages.count {
             let code = stages[i]
@@ -530,7 +548,7 @@ final class HealthExport: ObservableObject {
             let b = min(end, origin.addingTimeInterval(Double(j) * epoch))
             if a < b {
                 out.append(HKCategorySample(type: type, value: value.rawValue, start: a, end: b,
-                                            metadata: Self.meta("sleep.\(key).\(i).\(j)")))
+                                            metadata: sleepMetadata("sleep.\(key).\(i).\(j)")))
             }
             i = j
         }

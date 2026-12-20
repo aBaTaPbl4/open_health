@@ -20,6 +20,7 @@ final class BackgroundRingSync: ObservableObject {
     @Published private(set) var overnightEnabled: Bool
     @Published private(set) var next = UserDefaults.standard.object(forKey: pending) as? Date
     @Published private(set) var lastSuccess = UserDefaults.standard.object(forKey: completed) as? Date
+    @Published private(set) var lastShortcutSyncAt: Date?
     @Published private var refreshIssue: String?
     @Published private var overnightIssue: String?
     var issue: String? { refreshIssue ?? overnightIssue }
@@ -27,6 +28,7 @@ final class BackgroundRingSync: ObservableObject {
     private var registered = false
     private var overnightRegistered = false
     private var activeTask: BGTask?
+    private var shortcutTask: Task<Bool, Error>?
     private var worker: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
 
@@ -196,7 +198,7 @@ final class BackgroundRingSync: ObservableObject {
             submitNext(after: now)
         }
         // iOS can deliver both requests together. Preserve both schedules and use one ring connection.
-        guard activeTask == nil else {
+        guard activeTask == nil, shortcutTask == nil else {
             task.setTaskCompleted(success: false)
             return
         }
@@ -225,6 +227,82 @@ final class BackgroundRingSync: ObservableObject {
         guard await ring.run(keyHex: key, source: .background) != nil, !Task.isCancelled else { return false }
         lastSuccess = ring.lastSuccessfulSyncAt
         UserDefaults.standard.set(lastSuccess, forKey: Self.completed)
+        return await exportToHealth { self.activeTask === task }
+    }
+
+    enum ShortcutError: LocalizedError, Equatable {
+        case locked, busy, unpaired, failed, interrupted
+
+        var errorDescription: String? {
+            switch self {
+            case .locked: return "Unlock your iPhone and try again."
+            case .busy: return "A sync is already running. Try again later."
+            case .unpaired: return "Sync your ring in Open Oura before you use this shortcut."
+            case .failed: return "Sync failed. Keep the ring close and try again when Open Oura is idle."
+            case .interrupted: return "Sync stopped. Unlock your iPhone and return to Open Oura to finish."
+            }
+        }
+    }
+
+    static func checkShortcutAccess(unlocked: Bool, backgroundEnabled: Bool, busy: Bool, hasRing: Bool) throws {
+        guard unlocked || backgroundEnabled else { throw ShortcutError.locked }
+        guard !busy else { throw ShortcutError.busy }
+        guard hasRing else { throw ShortcutError.unpaired }
+    }
+
+    func syncFromShortcut() async throws -> Bool {
+        try Task.checkCancellation()
+        let ring = RingSync.shared
+        try Self.checkShortcutAccess(unlocked: UIApplication.shared.isProtectedDataAvailable,
+                                     backgroundEnabled: enabled, busy: ring.busy || activeTask != nil || shortcutTask != nil,
+                                     hasRing: ring.hasSavedPeripheral)
+        let work = Task {
+            try Task.checkCancellation()
+            guard let key = Keychain.loadKey() else {
+                throw UIApplication.shared.isProtectedDataAvailable ? ShortcutError.unpaired : ShortcutError.locked
+            }
+            // The background transfer accepts only the saved ring and never changes the schedule or pairing key.
+            guard await ring.run(keyHex: key, source: .background) != nil else {
+                try Task.checkCancellation()
+                throw ShortcutError.failed
+            }
+            defer { self.lastShortcutSyncAt = ring.lastSuccessfulSyncAt }
+            let complete = await self.exportToHealth {
+                self.shortcutTask?.isCancelled == false && (self.enabled || UIApplication.shared.isProtectedDataAvailable)
+            }
+            try Task.checkCancellation()
+            return complete
+        }
+        shortcutTask = work
+        let lock = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                if !self.enabled { work.cancel() }
+            }
+        }
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            work.cancel()
+        }
+        defer {
+            NotificationCenter.default.removeObserver(lock)
+            timeout.cancel()
+            shortcutTask = nil
+        }
+        do {
+            return try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
+            }
+        } catch is CancellationError {
+            try Task.checkCancellation()
+            throw ShortcutError.interrupted
+        }
+    }
+
+    private func exportToHealth(isActive: @escaping @MainActor () -> Bool) async -> Bool {
         guard HealthExport.shared.enabled else { return true }
         guard await WorkGate.shared.tryAcquire() else { return false }
         guard !Task.isCancelled else {
@@ -234,7 +312,7 @@ final class BackgroundRingSync: ObservableObject {
         let summary = await Task.detached(priority: .utility) { Core.base() }.value
         await WorkGate.shared.release()
         guard !Task.isCancelled, summary.error == nil else { return false }
-        return await HealthExport.shared.pushInBackground(summary) { self.activeTask === task }
+        return await HealthExport.shared.pushInBackground(summary, isActive: isActive)
     }
 
     private func stop(_ task: BGTask) {

@@ -43,6 +43,7 @@ xcrun -sdk iphonesimulator swiftc -O \
     "$GEN/oura_core.swift" "$APPDIR/Theme.swift" "$APPDIR/OuraApp.swift" \
     "$APPDIR/Models.swift" "$APPDIR/Core.swift" "$APPDIR/Components.swift" "$APPDIR/Reports.swift" \
     "$APPDIR/BLETransport.swift" "$APPDIR/RingSync.swift" "$APPDIR/ProfileSettings.swift" \
+    "$APPDIR/BackgroundRingSync.swift" "$APPDIR/SyncRingIntent.swift" \
     "$APPDIR/EventStore.swift" "$APPDIR/ModelCache.swift" "$APPDIR/ModelProgress.swift" \
     "$APPDIR/SleepStaging.swift" "$APPDIR/IbiCorrection.swift" "$APPDIR/CvaModel.swift" "$APPDIR/ActivityModel.swift" "$APPDIR/IllnessModel.swift" \
     "$APPDIR/Diagnostics.swift" "$APPDIR/HealthExport.swift" "$APPDIR/DayExport.swift" "$APPDIR/WorkCoordinator.swift" \
@@ -56,6 +57,8 @@ cp "$APPDIR/Info.plist" "$APP/Info.plist"
 # expand $(PRODUCT_BUNDLE_IDENTIFIER) (Xcode does this; raw swiftc doesn't) so
 # LaunchServices registers the app and `simctl launch $BUNDLE_ID` can find it.
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:0 $BUNDLE_ID.ring-refresh" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:1 $BUNDLE_ID.ring-overnight" "$APP/Info.plist"
 
 echo "==> bundle torch dylibs + model + data"
 mkdir -p "$APP/Frameworks"

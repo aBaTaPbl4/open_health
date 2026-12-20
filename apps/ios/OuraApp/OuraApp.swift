@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,6 +12,17 @@ import UniformTypeIdentifiers
 // each region tappable to open its own detail (sleep → SleepDetail, activity →
 // ActivityDetail). Mirrors the web dashboard's day card. Previous days live behind
 // "show all days" (AllDaysView → DayDetailView, which shows the same pairing).
+private func sleepPeriodNote(_ periods: [NightRow]) -> String {
+    let naps = periods.filter(\.isNap).count
+    let rests = periods.filter(\.isRest).count
+    let other = periods.count - naps - rests
+    var labels: [String] = []
+    if naps > 0 { labels.append(naps == 1 ? "1 nap" : "\(naps) naps") }
+    if other > 0 { labels.append(other == 1 ? "1 other sleep period" : "\(other) other sleep periods") }
+    if rests > 0 { labels.append(rests == 1 ? "1 rest" : "\(rests) rests") }
+    return labels.joined(separator: " · ")
+}
+
 struct TodayCard: View {
     let s: Summary
     let day: String
@@ -18,12 +30,12 @@ struct TodayCard: View {
     let onActivity: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // night — tap for the hypnogram + breakdown + that night's vitals
+            let periods = s.additionalSleepPeriods(forDay: day)
             if let n = s.night(forDay: day) {
                 Button(action: onSleep) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            ObsTag("sleep", icon: "moon.fill")
+                            ObsTag("main sleep", icon: "moon.fill")
                             Spacer()
                             Text(n.in_bed_h.map { String(format: "%.1fh", $0) } ?? "–")
                                 .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
@@ -38,6 +50,9 @@ struct TodayCard: View {
                             Text("efficiency \(Int(e))%").font(Obs.mono(12))
                                 .foregroundStyle(e >= 85 ? Obs.good : (e < 75 ? Obs.bad : Obs.ink2))
                         }
+                        if !periods.isEmpty {
+                            Text(sleepPeriodNote(periods)).font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                        }
                         if let estimate = s.readiness?.first(where: { $0.date == day }) {
                             HStack {
                                 Text(estimate.provisional ? "Readiness · preliminary" : "Readiness estimate")
@@ -51,6 +66,17 @@ struct TodayCard: View {
 
                 Rectangle().fill(Obs.trace.opacity(0.4)).frame(height: 0.5)
                     .padding(.vertical, 16)
+            } else if !periods.isEmpty {
+                Button(action: onSleep) {
+                    HStack {
+                        Text(sleepPeriodNote(periods)).font(Obs.mono(12)).foregroundStyle(Obs.ink)
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(Obs.trace)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 16)
             }
 
             // activity — tap for the movement ridge + steps/kcal + this day's workouts
@@ -135,6 +161,7 @@ struct AllDaysView: View {
     @ViewBuilder private func row(_ s: Summary, _ day: String) -> some View {
         let date = Self.ymd.date(from: day)
         let night = s.night(forDay: day)
+        let periods = s.additionalSleepPeriods(forDay: day)
         let stat = s.activity_daily[day]
         HStack(spacing: 12) {
             // weekday over day-of-month, a fixed column so the rows line up
@@ -162,6 +189,9 @@ struct AllDaysView: View {
                     Hypnogram(stages: n.hypnogram!, height: 12)
                 } else if let n = night, let start = n.start, let end = n.end {
                     Text("\(start) → \(end)").font(Obs.mono(10)).foregroundStyle(Obs.muted)
+                }
+                if !periods.isEmpty {
+                    Text(sleepPeriodNote(periods)).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                 }
             }
             Spacer(minLength: 4)
@@ -872,7 +902,10 @@ struct RootView: View {
         .sheet(item: $vital) { kind in if let s { VitalTrendView(s: s, kind: kind) } }
         #if TORCH
         .environment(\.dayAnalysis, DayAnalysisContext(summary: s,
-            isBusy: isRefreshingSummary || ring.busy, refresh: refreshDayAnalysis))
+            isBusy: isRefreshingSummary || ring.busy, refresh: refreshDayAnalysis, reloadSleep: refreshDerivedData))
+        #else
+        .environment(\.dayAnalysis, DayAnalysisContext(summary: s,
+            isBusy: isRefreshingSummary || ring.busy, refresh: nil, reloadSleep: refreshDerivedData))
         #endif
         .onAppear {
             // A cached summary makes launch immediate; this forced load replaces it
@@ -881,6 +914,9 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             requestAutomaticSync()
+        }
+        .onChange(of: refresh.lastShortcutSyncAt) { _, _ in
+            if WorkCoordinator.shared.available { load(force: true, clearCurrent: false) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             if refresh.due { requestAutomaticSync() } else { refresh.prepare() }
@@ -1056,10 +1092,14 @@ struct RootView: View {
     }
 
     @ViewBuilder private func content(_ s: Summary) -> some View {
-        let latestTemp = s.nights.first { $0.skin_temp != nil }
-        let latestOxygen = s.nights.first { $0.spo2_mean != nil }
-        let recentTemperatures = Array(s.nights.compactMap(\.skin_temp).prefix(14).reversed())
-        let recentOxygen = Array(s.nights.compactMap(\.spo2_mean).prefix(14).reversed())
+        let now = Date()
+        let recentAlerts = s.ringAlerts(days: 3, now: now)
+        let deviceAlerts = s.ringAlerts(days: 14, now: now)
+        let mainSleeps = s.nights.filter { !$0.isSideSleep }
+        let latestTemp = mainSleeps.first { $0.skin_temp != nil }
+        let latestOxygen = mainSleeps.first { $0.spo2_mean != nil }
+        let recentTemperatures = Array(mainSleeps.compactMap(\.skin_temp).prefix(14).reversed())
+        let recentOxygen = Array(mainSleeps.compactMap(\.spo2_mean).prefix(14).reversed())
         let latestHR = s.vitals.hr
         ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -1081,6 +1121,10 @@ struct RootView: View {
                         if let d = s.digest {
                             Text(d).font(Obs.prose(16, .regular)).foregroundStyle(Obs.ink)
                                 .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !recentAlerts.isEmpty {
+                            RingAlertList(alerts: recentAlerts).obsCard(padding: 12)
                         }
 
                         // today — last night's sleep + that day's activity as one unit, the
@@ -1225,6 +1269,12 @@ struct RootView: View {
                             ObsStat(label: "synced",
                                     value: s.device.flatMap { d in d.synced.map { "\($0) \(d.synced_hm ?? "")" } } ?? "–")
                         }
+                        if !deviceAlerts.isEmpty {
+                            DisclosureGroup("Recording alerts (14 days)") {
+                                RingAlertList(alerts: deviceAlerts).padding(.top, 8)
+                            }
+                            .font(Obs.prose(14, .medium)).tint(Obs.ink)
+                        }
                         BuildStamp(prefix: s.device?.days_of_data.map { span in
                             let obs = s.device?.observed_days.map { " (\($0) observed)" } ?? ""
                             return "\(String(format: "%.0f", span)) days\(obs) · \(s.device?.nights ?? s.nights.count) nights"
@@ -1295,6 +1345,9 @@ struct OuraApp: App {
     init() {
         DiagStore.shared.bootstrap()
         BackgroundRingSync.shared.register()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            OpenOuraShortcuts.updateAppShortcutParameters()
+        }
     }
     var body: some Scene { WindowGroup { RootView() } }
 }

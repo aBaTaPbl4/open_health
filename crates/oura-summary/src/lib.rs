@@ -16,8 +16,11 @@ mod community_sleep;
 pub mod hourly_hr;
 mod readiness;
 pub mod research_export;
+mod ring_alerts;
 pub mod ring_time;
 pub mod sleep_score;
+#[cfg(test)]
+mod sleep_period_tests;
 pub mod symptoms;
 
 /// An unanchored ring-clock epoch at least this long is worth a warning.
@@ -112,19 +115,44 @@ impl ModelRunner for NoModelRunner {
 pub fn profile_path(db: &Path) -> PathBuf {
     db.parent().unwrap_or(Path::new(".")).join("profile.json")
 }
-/// Read the user profile (defaults if absent or malformed).
-pub fn read_profile(db: &Path) -> Demographics {
+
+fn profile_fields(db: &Path) -> Value {
     std::fs::read_to_string(profile_path(db))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .map(|v| Demographics::from_json(&v))
         .unwrap_or_default()
 }
+
+pub fn read_profile(db: &Path) -> Demographics {
+    Demographics::from_json(&profile_fields(db))
+}
+
+fn daytime_window(profile: &Value) -> (f64, f64) {
+    let hour = |key: &str, default| {
+        profile[key].as_f64().filter(|h| (0.0..24.0).contains(h)).unwrap_or(default)
+    };
+    let start = hour("daytime_start_hour", 5.0);
+    let end = hour("daytime_end_hour", 22.0);
+    if start == end { (5.0, 22.0) } else { (start, end) }
+}
+
+fn profile_with_daytime(demo: Demographics, daytime: (f64, f64)) -> Value {
+    let mut profile = demo.to_json();
+    profile["daytime_start_hour"] = json!(daytime.0);
+    profile["daytime_end_hour"] = json!(daytime.1);
+    profile
+}
+
 pub fn write_profile(db: &Path, v: &Value) -> Result<Demographics> {
     let demo = Demographics::from_json(v);
+    let daytime = if v.get("daytime_start_hour").is_none() && v.get("daytime_end_hour").is_none() {
+        daytime_window(&profile_fields(db))
+    } else {
+        daytime_window(v)
+    };
     std::fs::write(
         profile_path(db),
-        serde_json::to_vec_pretty(&demo.to_json())?,
+        serde_json::to_vec_pretty(&profile_with_daytime(demo, daytime))?,
     )
     .context("writing profile.json")?;
     Ok(demo)
@@ -559,6 +587,7 @@ struct Night {
     spo2: Vec<f64>,
     spo2_packets: Vec<Value>,
     staging_issue: Option<&'static str>,
+    coverage: community_sleep::SignalCoverage,
     motion: Vec<f64>,
     // timestamped (time_ds, value) HRV/HR samples for stage-resolved autonomics — the
     // flat `rmssd`/`hr` vecs above drop timing, which we need to map each sample to its
@@ -607,6 +636,46 @@ struct BedPeriod {
     /// then the ring's own verdict, not a window that stopped early, so the
     /// sleep-signal extension below must leave it alone.
     staged: bool,
+}
+
+const MIN_SLEEP_DS: i64 = 15 * 60 * 10;
+
+fn sleep_kinds(
+    nights: &[Night],
+    hypnograms: &std::collections::HashMap<(i64, i64), Value>,
+    unix_s: impl Fn(i64, i64) -> f64,
+    tz: f64,
+    daytime: (f64, f64),
+) -> Vec<&'static str> {
+    let offset = offset_seconds(tz);
+    let opening = (daytime.0 * 3600.0).round() as i64;
+    let length = ((daytime.1 * 3600.0).round() as i64 - opening).rem_euclid(86_400);
+    let mut kinds = vec!["rest"; nights.len()];
+    let mut main = std::collections::BTreeMap::new();
+    for (index, night) in nights.iter().enumerate() {
+        let duration = night.end_ds - night.start_ds;
+        let all_awake = hypnograms.get(&(night.start_ds, night.captured_unix))
+            .and_then(|h| h["stages"].as_array())
+            .is_some_and(|s| !s.is_empty() && s.iter().all(|v| v.as_i64() == Some(4)));
+        if duration < MIN_SLEEP_DS || all_awake {
+            continue;
+        }
+        let start = unix_s(night.start_ds, night.captured_unix) as i64 + offset;
+        let end = unix_s(night.end_ds, night.captured_unix) as i64 + offset;
+        let since_open = (start - opening).rem_euclid(86_400);
+        let in_daytime = since_open + (end - start) < length;
+        kinds[index] = if in_daytime { "nap" } else { "other" };
+        // Prefer a long overnight sleep. Otherwise use the longest sleep of the wake day.
+        let rank = (!in_daytime && duration >= sleep_score::MIN_BASELINE_SLEEP_DS, duration);
+        let best = main.entry(end.div_euclid(86_400)).or_insert((rank, index));
+        if rank > best.0 {
+            *best = (rank, index);
+        }
+    }
+    for (_, index) in main.into_values() {
+        kinds[index] = "main";
+    }
+    kinds
 }
 
 const MAX_BED_BREAK_DS: i64 = 60 * 60 * 10;
@@ -2130,7 +2199,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             .unwrap_or_else(|_| db.to_path_buf())
     });
     let db = db_abs.as_path();
-    let demo = read_profile(db);
+    let profile = profile_fields(db);
+    let demo = Demographics::from_json(&profile);
+    let daytime = daytime_window(&profile);
     let _ = Store::migrate_if_writable(db);
     let store = Store::open_read_only(db).context("opening DB")?;
     let events = store.decoded_events().context("reading events")?;
@@ -2347,6 +2418,12 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 nt.end_ds = ov.end_ds;
                 nt.manual_bedtime = true;
             }
+            if estimate_sleep {
+                nt.coverage = community_sleep::SignalCoverage::new(
+                    unix_s_at(nt.start_ds, nt.captured_unix),
+                    unix_s_at(nt.end_ds, nt.captured_unix),
+                );
+            }
             nt
         })
         .collect();
@@ -2376,6 +2453,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             Ok(v) => v,
             Err(_) => continue,
         };
+        if estimate_sleep && packet_time.source.is_dated() && matches!(tag, 0x60 | 0x72 | 0x75) {
+            nights[idx].coverage.record(packet_time.unix, *tag, &v);
+        }
         match n {
             "hrv_event" => {
                 // Each array element is an `interval_min`-minute average; the event's
@@ -2528,6 +2608,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             .collect()
     };
 
+    let kinds = sleep_kinds(&nights, &hyps, unix_s_at, tz, daytime);
     let mut nights_json = Vec::new();
     let mut asleep_by_day: std::collections::BTreeMap<i64, i32> = Default::default();
     let mut incomplete_sleep_days = std::collections::BTreeSet::new();
@@ -2541,7 +2622,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
     // self-inclusion or future-data leakage.
     let mut prior_main_rhr: Vec<(f64, f64)> = Vec::new();
     let mut prior_main_hrv: Vec<(f64, f64)> = Vec::new();
-    for nt in &nights {
+    for (nt, &kind) in nights.iter().zip(&kinds) {
         let hyp = hyps.get(&(nt.start_ds, nt.captured_unix));
         let raw_stages: Vec<i64> = hyp
             .and_then(|h| h["stages"].as_array())
@@ -2618,10 +2699,10 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             ]),
             _ => None,
         };
-        if !complete_staging {
+        if kind != "rest" && !complete_staging {
             incomplete_sleep_days.insert((end_unix as i64 + offset_seconds(tz)).div_euclid(86_400));
         }
-        if asleep_s > 0 {
+        if kind != "rest" && asleep_s > 0 {
             let wake_day = (end_unix as i64 + offset_seconds(tz)).div_euclid(86_400);
             *asleep_by_day.entry(wake_day).or_default() += asleep_s;
         }
@@ -2633,7 +2714,8 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         let night_rhr = raw_lowest_hr.map(|x| x.round());
         let night_hrv = raw_mean_hrv.map(|x| x.round());
         let night_breath = median_of(&nt.breath);
-        let is_main_sleep = (nt.end_ds - nt.start_ds) >= sleep_score::MIN_BASELINE_SLEEP_DS;
+        let is_main_sleep = kind == "main"
+            && (nt.end_ds - nt.start_ds) >= sleep_score::MIN_BASELINE_SLEEP_DS;
         let rhr_baseline = if is_main_sleep {
             let priors: Vec<f64> = prior_main_rhr
                 .iter()
@@ -2654,10 +2736,10 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         } else {
             None
         };
-        let wake_ymd = Some(ymd_label(end_unix, tz));
+        let wake_ymd = ymd_label(end_unix, tz);
         // The official app's main hypnogram: the 30 s stages folded into 5-minute
         // blocks (Android `SleepPhaseConverter.aggregate30SecTo5Min`).
-        let stages_5min = (final_stages && !full_stages.is_empty())
+        let stages_5min = (final_stages && complete_staging)
             .then(|| aggregate_30s_to_5min(&full_stages));
         // Wall-clock start (unix s) of stages_full[0] when the stager reports it: NSSA
         // epochs sit on the 30 s grid floor30(bedtime start), not on start_ds.
@@ -2667,7 +2749,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             "ymd": ymd_label(start_unix, tz),
             // The morning you woke up: what the apps group a night under. Computed
             // here so the clients never have to guess it from the clock strings.
-            "wake_ymd": ymd_label(end_unix, tz),
+            "wake_ymd": wake_ymd,
             "start_unix": start_unix.round() as i64,
             "end_unix": end_unix.round() as i64,
             "clock_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
@@ -2727,7 +2809,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             "autonomic": autonomic,
             // A score whose every threshold traces to a paper rather than to a fit
             // against Oura's own number. See `sleep_score`.
-            "sleep_score": if complete_staging { sleep_score::score_night(sleep_score::NightInput {
+            "sleep_score": if complete_staging && kind == "main" { sleep_score::score_night(sleep_score::NightInput {
                 asleep_min: (asleep_s > 0).then(|| asleep_s as f64 / 60.0),
                 efficiency_pct: hyp.and_then(|h| h["efficiency_pct"].as_f64()),
                 onset_latency_min: metrics["sol_min"].as_f64(),
@@ -2743,8 +2825,13 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             }) } else { Value::Null },
             "breath_rate": night_breath.map(|b| (b * 10.0).round() / 10.0),
         });
+        night_json["sleep_kind"] = json!(kind);
+        night_json["is_nap"] = json!(kind == "nap");
         night_json["stages_5min"] = json!(stages_5min);
         night_json["stages_t0_unix"] = json!(stages_t0_unix);
+        if let Some(missing) = nt.coverage.missing_seconds() {
+            night_json["signal_gaps_s"] = missing;
+        }
         if let Some(issue) = nt.staging_issue {
             night_json["staging_issue"] = json!(issue);
         }
@@ -2757,9 +2844,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 prior_main_hrv.push((end_unix, hrv_mean));
             }
         }
-        if let Some(day) = wake_ymd.clone() {
+        if kind == "main" {
             nightly_biomarkers.push((
-                day,
+                wake_ymd,
                 symptoms::NightBiomarkers {
                     skin_temp: nightly_skin_temp(&nt.temp),
                     lowest_hr: night_rhr,
@@ -2907,9 +2994,10 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         .collect::<serde_json::Map<_, _>>()
         .into();
 
-    let hrv_by_night: Vec<Option<f64>> = nights.iter().map(|n| mean(&n.rmssd)).collect();
-    let rhr_by_night: Vec<Option<f64>> = nights
-        .iter()
+    let main_nights = nights.iter().zip(&kinds)
+        .filter_map(|(night, &kind)| (kind == "main").then_some(night));
+    let hrv_by_night: Vec<Option<f64>> = main_nights.clone().map(|n| mean(&n.rmssd)).collect();
+    let rhr_by_night: Vec<Option<f64>> = main_nights
         .map(|n| n.hr.iter().cloned().reduce(f64::min))
         .collect();
     let hrv_stat = vital_stat(&hrv_by_night);
@@ -3019,27 +3107,23 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         ),
         insight("Stress / resilience", false, "needs cloud scores"),
     ]);
-    let mut battery: Option<(i64, i64, Option<f64>)> = None;
+    let mut battery: Option<(i64, Option<i64>, Option<f64>)> = None;
     let mut battery_best_unix: Option<f64> = None;
     let mut battery_readings: Vec<(f64, i64)> = Vec::new();
+    let mut dated_battery = std::collections::BTreeMap::new();
     for (ds, tag, jstr, cu) in &events {
-        if name_of(*tag) == "debug_data" && jstr.contains("battery_pct") {
-            if let Ok(v) = serde_json::from_str::<Value>(jstr) {
-                if let Some(p) = v["battery_pct"].as_i64() {
-                    let b_unix = is_dated(*ds, *cu).then(|| unix_s_at(*ds, *cu));
-                    if prefer_battery_reading(b_unix, battery_best_unix) {
-                        battery = Some((p, v["voltage_mv"].as_i64().unwrap_or(0), b_unix));
-                        if b_unix.is_some() {
-                            battery_best_unix = b_unix;
-                        }
-                    }
-                    if let Some(u) = b_unix {
-                        if (0..=100).contains(&p) {
-                            battery_readings.push((u, p));
-                        }
-                    }
-                }
-            }
+        let Some((pct, voltage)) = ring_alerts::battery_report(name_of(*tag), jstr) else {
+            continue;
+        };
+        let time = clock.resolve(*ds, *cu);
+        let recorded = time.source.is_dated().then_some(time.unix);
+        if prefer_battery_reading(recorded, battery_best_unix) {
+            battery = Some((pct, voltage, recorded));
+            battery_best_unix = recorded;
+        }
+        if let Some(unix) = recorded {
+            battery_readings.push((unix, pct));
+            dated_battery.insert(unix.round() as i64, pct);
         }
     }
 
@@ -3069,7 +3153,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         "decoded_events": decoded_events_total,
         "nights": nights.len(),
         "battery_pct": battery.map(|b| b.0),
-        "battery_v": battery.map(|b| (b.1 as f64 / 1000.0 * 100.0).round() / 100.0),
+        "battery_v": battery.and_then(|b| b.1).map(|mv| (mv as f64 / 10.0).round() / 100.0),
         "battery_recorded": battery.and_then(|b| b.2).map(|u| date_label(u, tz)),
         "battery_recorded_hm": battery.and_then(|b| b.2).map(|u| hm(u, tz)),
         "battery_fresh_hours": battery.and_then(|b| b.2).map(|u| ((now - u) / 3600.0 * 10.0).round() / 10.0),
@@ -3166,8 +3250,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         "tz": tz,
         "digest": digest,
         "clock": clock_diag,
+        "ring_alerts": ring_alerts::alerts(&clock, &dated_battery, now as i64),
         "device": device,
-        "profile": demo.to_json(),
+        "profile": profile_with_daytime(demo, daytime),
         "nights": nights_json,
         "readiness": readiness::score_days(&nights_json, &activity_daily),
         "sleep_debt": sleep_debt,

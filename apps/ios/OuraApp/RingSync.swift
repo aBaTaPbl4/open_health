@@ -508,6 +508,8 @@ final class RingSync: ObservableObject {
         UserDefaults.standard.string(forKey: Self.preferredPeripheralKey).flatMap(UUID.init(uuidString:))
     }
 
+    var hasSavedPeripheral: Bool { preferredPeripheralID != nil }
+
     private func rememberPeripheral(_ id: UUID?) {
         guard let id else { return }
         UserDefaults.standard.set(id.uuidString, forKey: Self.preferredPeripheralKey)
@@ -662,7 +664,7 @@ final class RingSync: ObservableObject {
     func run(keyHex: String, source: Source) async -> SyncReport? {
         guard !busy else { return nil }
         let background = source == .background
-        if background && preferredPeripheralID == nil { return nil }
+        if background && !hasSavedPeripheral { return nil }
         connectionIssue = nil
         lastReport = nil   // clear any prior success so a failed retry isn't read as one
         lastProgressBytes = nil
@@ -805,7 +807,11 @@ final class RingSync: ObservableObject {
                     }
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
-                let report = try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
+                let report = try await withTaskCancellationHandler {
+                    try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
+                } onCancel: {
+                    if background { t.abort() }
+                }
                 if source == .manual { saveManualKey(key) }
                 rememberSerial(report.serial)
                 rememberPeripheral(t.connectedPeripheralID)

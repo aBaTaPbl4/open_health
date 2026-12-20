@@ -734,12 +734,7 @@ impl RingSession {
             // The app-layer command is refused by some firmware; the plain one is not.
             let _ = client.sync_time().await;
         }
-        // Ask the ring to run its sleep analysis before draining. Bedtime periods are
-        // the ONLY thing build_summary turns into nights, and the ring writes one when
-        // it postprocesses a sleep — not while it is recording one. Triggering it here
-        // gives the ring the whole drain to finish, so a fast postprocess lands in this
-        // sync rather than the next. Fire-and-forget: a refusal is not a sync failure.
-        let _ = client.check_sleep_analysis(false).await;
+        // The first history request already sends the same sleep analysis command.
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
 
@@ -1137,6 +1132,69 @@ mod raw_event_tests {
         let mut out = vec![0x11, 0x06, events_received, 0x00];
         out.extend_from_slice(&bytes_left.to_le_bytes());
         out
+    }
+
+    #[tokio::test]
+    async fn first_flush_requests_sleep_and_the_final_read_keeps_late_events() {
+        struct Progress;
+        impl SyncProgressListener for Progress {
+            fn on_progress(&self, _: String, _: u64, _: u32) {}
+        }
+        struct Ring {
+            tx: broadcast::Sender<Vec<u8>>,
+            flushes: AtomicU32,
+        }
+        impl BleWriter for Ring {
+            fn write(&self, data: Vec<u8>) {
+                match data[0] {
+                    0x28 => {
+                        assert_eq!(data, oura_protocol::protocol::req_check_sleep_analysis(false));
+                        self.flushes.fetch_add(1, Ordering::SeqCst);
+                        self.tx.send(vec![0x29, 1, 0]).unwrap();
+                    }
+                    0x2f => {
+                        assert_eq!(self.flushes.load(Ordering::SeqCst), 1);
+                        self.tx.send(vec![0x2f, 2, 0, 0x41]).unwrap();
+                    }
+                    0x10 => {
+                        let pass = self.flushes.load(Ordering::SeqCst);
+                        match pass {
+                            1 => {
+                                self.tx.send(event_frame(0x43, 100, b"start")).unwrap();
+                                self.tx.send(summary_frame(1, 0)).unwrap();
+                            }
+                            2 => {
+                                let tx = self.tx.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                    let period = [10_u32.to_le_bytes(), 101_u32.to_le_bytes()].concat();
+                                    tx.send(event_frame(0x76, 101, &period)).unwrap();
+                                    tx.send(summary_frame(1, 0)).unwrap();
+                                });
+                            }
+                            3 => { self.tx.send(summary_frame(0, 0)).unwrap(); }
+                            _ => panic!("Unexpected history request"),
+                        }
+                    }
+                    _ => panic!("Unexpected command"),
+                }
+            }
+        }
+        let (tx, _) = broadcast::channel(16);
+        let ring = Arc::new(Ring { tx: tx.clone(), flushes: AtomicU32::new(0) });
+        let client = OuraClient::new(FfiTransport { tx, writer: ring.clone() });
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        store.lock().unwrap().upsert_device("S1", None, None).unwrap();
+        let inserted = AtomicU32::new(0);
+        let error = Mutex::new(None);
+        let outcome = drain_into_store(&client, 0, "S1", &store, &inserted, &error, &Progress)
+            .await
+            .unwrap();
+        assert_eq!(outcome.events_synced, 2);
+        assert_eq!(ring.flushes.load(Ordering::SeqCst), 3);
+        let db = store.lock().unwrap();
+        assert_eq!(db.cursor("S1").unwrap(), 102);
+        assert!(db.decoded_events().unwrap().iter().any(|e| e.1 == 0x76));
     }
 
     #[tokio::test]

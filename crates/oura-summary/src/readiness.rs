@@ -151,6 +151,11 @@ pub(super) fn score_days(nights: &[Value], activity: &Value) -> Vec<Value> {
     };
     let mut main = BTreeMap::<i64, &Value>::new();
     for night in nights {
+        if night["sleep_kind"].as_str().is_some_and(|kind| kind != "main")
+            || night["is_nap"].as_bool() == Some(true)
+        {
+            continue;
+        }
         let Some(day) = wake_day(night) else {
             continue;
         };

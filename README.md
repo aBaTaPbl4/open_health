@@ -18,15 +18,18 @@ flowchart LR
 This fork adds local sleep analysis to the standard iPhone build. You can use it without the private Torch files.
 
 - **Sleep**. The app keeps complete ring stages. Otherwise, a community model can estimate stages from heartbeat intervals, movement and temperature.
+- **Naps and rest**. Each day shows main sleep, naps, other sleep and rest. Change your daytime hours in **Profile > Sleep schedule**.
+- **Recording gaps**. The sleep report shows missing time for each sensor. The device view lists clock gaps and empty battery reports.
 - **Apple Health**. The app can share time in bed, Core, Deep, REM and Awake. The sleep report identifies estimates and explains missing signals.
 - **Blood oxygen**. The app can share one average per direct oxygen packet with a known time. Some rings supply only indirect measurements.
 - **Readiness**. The app shows a daily estimate and its contributing factors. It marks the score as preliminary until it has 14 qualifying nights.
 - **Background sync**. The app requests local times of 00:00, 06:00, 12:00 and 18:00. Extra sync during overnight charging is optional.
+- **Shortcuts**. Use [Sync Ring with a wake alarm](docs/iphone-fork-review.md#sync-after-an-alarm) to request a sync when you stop your alarm.
 
 iOS decides when background tasks run. The model can miss stages when signals are incomplete.
 These estimates have no clinical validation. The screenshots below show the original Ring 5 app.
 
-See the [iPhone fork review](docs/iphone-fork-review.md) for source links, test results and recommended improvements.
+See the [iPhone fork review](docs/iphone-fork-review.md) for source links, changes and test coverage.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" width="32%" alt="Daily overview with sleep, activity and vital trends" />

@@ -486,6 +486,35 @@ struct Hypnogram: View {
     }
 }
 
+struct RingAlertList: View {
+    let alerts: [RingAlert]
+
+    private func time(_ seconds: Int64) -> String {
+        Date(timeIntervalSince1970: Double(seconds)).formatted(date: .abbreviated, time: .shortened)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(alerts, id: \.self) { alert in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: alert.kind == "battery_empty" ? "battery.0percent" : "clock.badge.exclamationmark")
+                        .foregroundStyle(Obs.alert)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        let end = time(alert.end_unix)
+                        Text(alert.start_unix.map { "\(time($0)) to \(end)" } ?? end)
+                            .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                        Text(alert.message).font(Obs.prose(14)).foregroundStyle(Obs.ink)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 // Continuous movement ridge from the 96 × 15-min MET-above-rest buckets — the web
 // actogram's ridge, model-free (computed from raw MET). One day's profile.
 struct MovementRidge: View {

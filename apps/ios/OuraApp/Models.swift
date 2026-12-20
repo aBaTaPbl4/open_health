@@ -46,6 +46,13 @@ struct OxygenPacket: Codable {
     let percent: Double
 }
 
+struct SleepSignalGaps: Codable {
+    let beats: Int
+    let motion: Int
+    let temperature: Int
+    var hasGaps: Bool { beats > 0 || motion > 0 || temperature > 0 }
+}
+
 struct NightRow: Codable, Identifiable {
     var date: String?; var ymd: String?; var start_ds: Int64?; var end_ds: Int64?
     var raw_start_ds: Int64?; var raw_end_ds: Int64?; var bedtime_adjusted: Bool?
@@ -66,6 +73,7 @@ struct NightRow: Codable, Identifiable {
     var stages_full: [Int]? = nil
     var staging_source: String? = nil
     var staging_issue: String? = nil
+    var signal_gaps_s: SleepSignalGaps?
     /// The official app's main chart: 30 s stages folded into 5-minute blocks.
     var stages_5min: [Int]? = nil
     /// Unix time of the first 30-second interval.
@@ -73,6 +81,12 @@ struct NightRow: Codable, Identifiable {
     var staging_coverage_pct: Double? = nil
     var staging_complete: Bool? = nil
     var captured_unix: Int64? = nil
+    var sleep_kind: String?
+    var is_nap: Bool?
+    var isNap: Bool { sleep_kind.map { $0 == "nap" } ?? (is_nap == true) }
+    var isOtherSleep: Bool { sleep_kind == "other" }
+    var isRest: Bool { sleep_kind == "rest" }
+    var isSideSleep: Bool { isNap || isOtherSleep || isRest }
     var stagingKey: String { "\(start_ds ?? 0):\(start_unix ?? captured_unix ?? 0)" }
     var hypnogram: [Int]? { stages_full ?? stages }
     var analysisStages: [Int] {
@@ -95,10 +109,30 @@ struct NightRow: Codable, Identifiable {
         case "missing_motion": return "Sleep movement data is missing. Sync the ring after waking."
         case "missing_temperature": return "Sleep temperature data is missing. Sync the ring after waking."
         case "pending": return "The app will check this night again at the next sync."
+        case "signal_gaps": return "Some intervals lack sensor data. Sync again to check for later readings."
         default: return "The app could not estimate stages for this night. Check the overnight signals and sync again."
         }
     }
-    var stagingComplete: Bool { staging_complete ?? (hypnogram?.allSatisfy { (1...4).contains($0) } ?? false) }
+    // Older summaries can contain only chart points spread across the entire night.
+    func stageGrid(duration: Double) -> (offset: Double, step: Double) {
+        let count = Double(hypnogram?.count ?? 0)
+        let fullGrid = abs(count * 30 - duration) < 31
+        let native = stages_full != nil || stages_t0_unix != nil || fullGrid
+        let offset = stages_t0_unix.flatMap { first in start_unix.map { first - Double($0) } } ?? 0
+        return (fullGrid && abs(offset) >= 30 ? 0 : offset, native ? 30 : duration / max(1, count))
+    }
+    var stageSpan: [Double]? {
+        guard durationS > 0, let stages = hypnogram else { return nil }
+        let grid = stageGrid(duration: durationS)
+        return [grid.offset / durationS, (grid.offset + Double(stages.count) * grid.step) / durationS]
+    }
+    var stagingComplete: Bool {
+        guard staging_complete != false, let stages = hypnogram, !stages.isEmpty,
+              stages.allSatisfy({ (1...4).contains($0) }) else { return false }
+        guard durationS > 0 else { return true }
+        let grid = stageGrid(duration: durationS)
+        return grid.offset <= 0 && durationS - grid.offset - grid.step * Double(stages.count) < 30
+    }
     var durationS: Double {
         if let start_unix, let end_unix { return Double(end_unix - start_unix) }
         return (in_bed_h ?? 0) * 3600
@@ -185,7 +219,15 @@ enum JSONValue: Codable {
 }
 
 struct DailyStat: Codable { var active_kcal: Double?; var total_kcal: Double?; var steps: Double?; var distance_m: Double? }
-struct Profile: Codable { var sex: String?; var age: Double?; var height_m: Double?; var weight_kg: Double?; var ring_size: Double? }
+struct Profile: Codable {
+    var sex: String?
+    var age: Double?
+    var height_m: Double?
+    var weight_kg: Double?
+    var ring_size: Double?
+    var daytime_start_hour: Double?
+    var daytime_end_hour: Double?
+}
 // a detected activity session (on-device automatic_activity_detection)
 struct WorkoutSession: Identifiable, Codable {
     let start: String; let end: String; let durationMin: Int; let label: String; let isWorkout: Double
@@ -338,6 +380,12 @@ struct ReadinessDay: Codable {
     let nights_of_history: Int
     let contributors: [ReadinessContributor]
 }
+struct RingAlert: Codable, Hashable {
+    let kind: String
+    let start_unix: Int64?
+    let end_unix: Int64
+    let message: String
+}
 struct Summary: Codable {
     var analysis_digest: String? = nil
     var analysis_version: Int? = nil
@@ -348,6 +396,7 @@ struct Summary: Codable {
     var vitals = Vitals()
     var activity_profile: [String: [Double]] = [:]   // date → 96 × 15-min mean MET-above-rest
     var activity_daily: [String: DailyStat] = [:]     // date → steps / active-kcal / total-kcal
+    var ring_alerts: [RingAlert] = []
     var profile: Profile?
     var cardio: Cardio?
     var fitness: Fitness?
@@ -365,7 +414,7 @@ struct Summary: Codable {
     enum CodingKeys: String, CodingKey {
         case analysis_digest, analysis_version
         case digest, device, nights, clock, vitals, activity_profile, activity_daily, profile, cardio, fitness, error
-        case symptoms, readiness
+        case symptoms, readiness, ring_alerts
         case sleepDebt = "sleep_debt"
     }
     init() {}
@@ -381,6 +430,7 @@ struct Summary: Codable {
         device = try? c.decodeIfPresent(Device.self, forKey: .device)
         nights = (try? c.decodeIfPresent([NightRow].self, forKey: .nights)) ?? []
         clock = try? c.decodeIfPresent(ClockDiag.self, forKey: .clock)
+        ring_alerts = (try? c.decodeIfPresent([RingAlert].self, forKey: .ring_alerts)) ?? []
         vitals = (try? c.decodeIfPresent(Vitals.self, forKey: .vitals)) ?? Vitals()
         activity_profile = (try? c.decodeIfPresent([String: [Double]].self, forKey: .activity_profile)) ?? [:]
         activity_daily = (try? c.decodeIfPresent([String: DailyStat].self, forKey: .activity_daily)) ?? [:]
@@ -394,6 +444,12 @@ struct Summary: Codable {
     }
     /// recent days (newest first) that have a movement profile.
     var activeDays: [String] { activity_profile.keys.sorted(by: >) }
+
+    func ringAlerts(days: Int, now: Date) -> [RingAlert] {
+        let end = Int64(now.timeIntervalSince1970)
+        let window = (end - Int64(days) * 86_400)...end
+        return ring_alerts.filter { window.contains($0.end_unix) }
+    }
 }
 
 extension Summary {
@@ -433,21 +489,35 @@ extension Summary {
         return set.sorted(by: >)
     }
 
-    // the primary sleep you woke from on the morning of `day` — the longest in-bed night
-    // wins over same-morning naps. Falls back to a MM-DD match for older data lacking ymd.
+    // Older summaries have no sleep kind and sometimes no wake date.
     func night(forDay day: String) -> NightRow? {
-        let cands = nights.filter { wakeYmd($0) == day }
-        if let best = cands.max(by: { ($0.in_bed_h ?? 0) < ($1.in_bed_h ?? 0) }) { return best }
-        return nights.first { $0.ymd == nil && ($0.date ?? "").hasSuffix(String(day.suffix(5))) }
+        let periods = nights.filter { wakeYmd($0) == day }
+        if let main = periods.first(where: { $0.sleep_kind == "main" }) { return main }
+        if !periods.isEmpty {
+            return periods.filter { !$0.isSideSleep }.max { $0.durationS < $1.durationS }
+        }
+        return nights.first {
+            !$0.isSideSleep && wakeYmd($0) == nil && ($0.date ?? "").hasSuffix(String(day.suffix(5)))
+        }
+    }
+
+    func additionalSleepPeriods(forDay day: String) -> [NightRow] {
+        let main = night(forDay: day)
+        return nights.filter {
+            wakeYmd($0) == day && ($0.isSideSleep || $0.id != main?.id)
+        }.sorted {
+            if let a = $0.start_unix, let b = $1.start_unix { return a < b }
+            return ($0.start ?? "") < ($1.start ?? "")
+        }
     }
     func workoutsOn(_ day: String) -> [WorkoutSession] {
         workouts.filter { $0.isWorkout >= 0.5 && $0.dayLabel == day }
     }
 
-    /// One value per wake-date (longest night wins), oldest first — feeds vital trend charts.
+    /// One value per main sleep, oldest first.
     func nightlySeries(_ pick: (NightRow) -> Double?) -> [DatedVital] {
         var byDay: [String: (dur: Double, value: Double)] = [:]
-        for night in nights {
+        for night in nights where !night.isSideSleep {
             guard let value = pick(night), value.isFinite else { continue }
             guard let day = wakeYmd(night) ?? night.ymd else { continue }
             let dur = night.in_bed_h ?? 0
@@ -539,15 +609,15 @@ struct WakingActivityTimeline {
 }
 
 extension Summary {
-    func wakingActivityTimeline(for day: String, now: Date = Date()) -> WakingActivityTimeline {
-        let recentMainSleeps = Array(nights.filter { ($0.in_bed_h ?? 0) >= 3 }.prefix(14))
+    func wakingActivityTimeline(for day: String, now: Date) -> WakingActivityTimeline {
+        let recentMainSleeps = Array(nights.filter { !$0.isSideSleep && $0.durationS >= 10_800 }.prefix(14))
         let wake = night(forDay: day)?.end.flatMap(clockHour)
             ?? median(recentMainSleeps.compactMap { $0.end.flatMap(clockHour) })
             ?? 6
 
         // Prefer the sleep that actually started after this waking day. On a current
         // day it does not exist yet, so use the recent median main-sleep onset.
-        let sameDaySleeps = nights.filter { $0.ymd == day && ($0.in_bed_h ?? 0) >= 3 }
+        let sameDaySleeps = nights.filter { !$0.isSideSleep && $0.ymd == day && $0.durationS >= 10_800 }
         let observedBed = sameDaySleeps.max { ($0.in_bed_h ?? 0) < ($1.in_bed_h ?? 0) }?
             .start.flatMap(clockHour).map { hourAfterWake($0, wake: wake) }
         let estimatedBed = median(recentMainSleeps.compactMap { n -> Double? in
@@ -677,7 +747,7 @@ enum BedtimeOverrideStore {
         return (parts.first ?? 0) * 60 + (parts.count > 1 ? parts[1] : 0)
     }
 
-    static func set(startHM: String, endHM: String, forNightKey key: String, night: NightRow? = nil, dbPath: String? = nil) throws {
+    static func set(startHM: String, endHM: String, forNightKey key: String, night: NightRow?, dbPath: String?) throws {
         var map = load(dbPath: dbPath)
         let baseStartDs = night?.raw_start_ds ?? night?.start_ds ?? 10_000
         let baseStartMin = hmMinutes(night?.raw_start ?? night?.start ?? "00:00")
@@ -688,7 +758,8 @@ enum BedtimeOverrideStore {
         if deltaStartMin < -720 { deltaStartMin += 1440 }
         let spanMin = newEndMin > newStartMin ? (newEndMin - newStartMin) : (newEndMin + 1440 - newStartMin)
         let startDs = baseStartDs + Int64(deltaStartMin) * 600
-        let endDs = startDs + Int64(max(30, min(1200, spanMin))) * 600
+        let minimum = night?.isSideSleep == true ? 1 : 30
+        let endDs = startDs + Int64(max(minimum, min(1200, spanMin))) * 600
         let entry = Entry(start_ds: startDs, end_ds: endDs, start: startHM, end: endHM)
         map[key] = entry
         if let rawStart = night?.raw_start_ds ?? night?.start_ds {
@@ -700,7 +771,7 @@ enum BedtimeOverrideStore {
         try write(map, dbPath: dbPath)
     }
 
-    static func clear(forNightKey key: String, night: NightRow? = nil, dbPath: String? = nil) throws {
+    static func clear(forNightKey key: String, night: NightRow?, dbPath: String?) throws {
         var map = load(dbPath: dbPath)
         map.removeValue(forKey: key)
         if let rawStart = night?.raw_start_ds ?? night?.start_ds {

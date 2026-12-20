@@ -166,6 +166,7 @@ enum EventStore {
     struct RingClock {
         private static let epochResetSlackDs: Int64 = 6 * 3600 * 10
         private static let futureSlackSeconds: Int64 = 6 * 3600
+        private static let bootAfterAnchorDs: Int64 = 60 * 10
         // Two anchors of one boot must agree on the counter rate (10 ds/s plus drift).
         // A fresh ring's first days ran the counter erratically — weeks of ds in an
         // hour — so nothing between two disagreeing anchors has a calendar day.
@@ -291,7 +292,7 @@ enum EventStore {
             return Double(prev.unix) + frac * Double(next.unix - prev.unix)
         }
 
-        func resolve(_ ds: Int64, capturedUnix: Int64? = nil) -> (unix: Double, source: Source) {
+        func resolve(_ ds: Int64, capturedUnix: Int64?) -> (unix: Double, source: Source) {
             let candidates = epochs.filter {
                 ds >= $0.minDs - Self.epochResetSlackDs
                     && ds <= $0.maxDs + Self.epochResetSlackDs
@@ -316,8 +317,8 @@ enum EventStore {
                 case .stalled(let before, let after):
                     let late = Double(after.unix) - Double(after.ds - ds) / 10.0
                     let early = Double(before.unix) + Double(ds - before.ds) / 10.0
-                    // A ring_start between the anchors marks the stall exactly.
-                    let boots = epoch.boots.filter { $0 > before.ds && $0 <= after.ds }
+                    // The ring can record its first time sync just before the restart event.
+                    let boots = epoch.boots.filter { $0 > before.ds && $0 <= after.ds + Self.bootAfterAnchorDs }
                     if let first = boots.min(), let last = boots.max(), ds >= first && ds < last {
                         return (nearestPredicted, .undated)
                     }

@@ -12,6 +12,95 @@ type Event = (i64, u8, String, i64);
 type Prediction = (i64, Vec<i64>);
 type Cache = BTreeMap<u64, Option<Prediction>>;
 const EPOCH_MS: i64 = 30_000;
+const BEATS: u8 = 1;
+const MOTION: u8 = 2;
+const TEMPERATURE: u8 = 4;
+
+#[derive(Default)]
+pub(super) struct SignalCoverage {
+    start: i64,
+    end: i64,
+    first: i64,
+    slots: Vec<u8>,
+}
+
+impl SignalCoverage {
+    pub(super) fn new(start: f64, end: f64) -> Self {
+        let start = (start * 1000.0).round() as i64;
+        let end = (end * 1000.0).round() as i64;
+        if end <= start || end - start > 48 * 3600 * 1000 {
+            return Self::default();
+        }
+        let first = start.div_euclid(EPOCH_MS);
+        let count = (end - 1).div_euclid(EPOCH_MS) - first + 1;
+        Self { start, end, first, slots: vec![0; count as usize] }
+    }
+
+    fn mark(&mut self, time: i64, signal: u8) {
+        if (self.start..self.end).contains(&time) {
+            self.slots[(time.div_euclid(EPOCH_MS) - self.first) as usize] |= signal;
+        }
+    }
+
+    pub(super) fn record(&mut self, unix: f64, tag: u8, packet: &Value) {
+        let mut time = (unix * 1000.0).round() as i64;
+        match tag {
+            0x60 => {
+                if let Some(intervals) = packet["ibi_ms"].as_array() {
+                    for interval in intervals.iter().rev().filter_map(Value::as_u64) {
+                        if interval > 0 && interval <= u16::MAX as u64 {
+                            time -= interval as i64;
+                            self.mark(time, BEATS);
+                        }
+                    }
+                }
+            }
+            0x72 if packet["acm_mad"].as_array().is_some_and(|a| a.len() >= 6) => {
+                self.mark(time, MOTION);
+            }
+            0x75 => {
+                if let Some(temps) = packet["temps_c"].as_array() {
+                    for temp in temps.iter().rev() {
+                        if temp.as_f64().is_some_and(|c| c >= 10.0) {
+                            self.mark(time, TEMPERATURE);
+                        }
+                        time -= EPOCH_MS;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn missing_seconds(&self) -> Option<Value> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let missing = |signal| {
+            let mut ms = 0;
+            for (i, flags) in self.slots.iter().enumerate() {
+                if flags & signal == 0 {
+                    let at = (self.first + i as i64) * EPOCH_MS;
+                    ms += (at + EPOCH_MS).min(self.end) - at.max(self.start);
+                }
+            }
+            (ms + 500) / 1000
+        };
+        Some(json!({
+            "beats": missing(BEATS), "motion": missing(MOTION), "temperature": missing(TEMPERATURE),
+        }))
+    }
+
+    fn mask_gaps(&self, first_ms: i64, stages: &mut [i64]) {
+        let offset = first_ms.div_euclid(EPOCH_MS) - self.first;
+        for (i, stage) in stages.iter_mut().enumerate() {
+            let index = (i as i64 + offset) as usize;
+            if self.slots.get(index).copied() != Some(BEATS | MOTION | TEMPERATURE) {
+                *stage = 0;
+            }
+        }
+    }
+}
 
 pub(super) fn estimate(
     db: &Path,
@@ -92,9 +181,21 @@ pub(super) fn estimate(
             continue;
         };
         if let Some((first_ms, stages)) = &prediction {
-            let mut report = hypnogram(night.start_ds, stages, "xgb");
-            report["stages_t0_unix"] = json!(*first_ms as f64 / 1000.0);
-            results.insert((night.start_ds, night.captured_unix), report);
+            let mut covered = stages.clone();
+            night.coverage.mask_gaps(*first_ms, &mut covered);
+            let key = (night.start_ds, night.captured_unix);
+            let recorded = results.get(&key)
+                .and_then(|h| h["stages"].as_array())
+                .map_or(0, |s| s.iter().filter(|v| v.as_i64().is_some_and(|c| (1..=4).contains(&c))).count());
+            let known = covered.iter().filter(|&&c| c != 0).count();
+            if known < stages.len() {
+                night.staging_issue = Some("signal_gaps");
+            }
+            if known > recorded {
+                let mut report = hypnogram(night.start_ds, &covered, "xgb");
+                report["stages_t0_unix"] = json!(*first_ms as f64 / 1000.0);
+                results.insert(key, report);
+            }
         } else {
             night.staging_issue = Some("no_prediction");
         }
@@ -253,6 +354,21 @@ fn save_cache(path: &Path, cache: &Cache) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::{build_summary, build_summary_with_sleep, NoModelRunner, Store};
+
+    #[test]
+    fn coverage_counts_partial_edges_and_packed_measurements() {
+        let mut coverage = SignalCoverage::new(5.0, 95.0);
+        coverage.record(60.0, 0x75, &json!({"temps_c":[34.0, 34.2]}));
+        coverage.record(60.0, 0x72, &json!({"acm_mad":[1,2,3,4,5,6]}));
+        coverage.record(61.0, 0x60, &json!({"ibi_ms":[1000,1000]}));
+        coverage.record(95.0, 0x72, &json!({"acm_mad":[1,2,3,4,5,6]}));
+        assert_eq!(coverage.missing_seconds(), Some(json!({
+            "beats": 30, "motion": 60, "temperature": 30
+        })));
+        let mut stages = [1, 2, 3, 4];
+        coverage.mask_gaps(0, &mut stages);
+        assert_eq!(stages, [0, 0, 3, 0]);
+    }
 
     #[test]
     fn coverage_checks_valid_samples_and_both_ends_of_the_window() {

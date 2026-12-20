@@ -44,13 +44,100 @@ final class HealthExportTests: XCTestCase {
         XCTAssertEqual(stages.reduce(0.0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }, 28_800)
         XCTAssertEqual(samples.compactMap { $0 as? HKQuantitySample }.count, 1)
 
+        XCTAssertEqual(night.signal_gaps_s?.hasGaps, false)
+        let remove = "DELETE FROM events WHERE tag = 0x72 AND ring_timestamp >= 36000 AND ring_timestamp < 39000"
+        XCTAssertEqual(sqlite3_exec(db, remove, nil, nil, nil), SQLITE_OK)
+        let partialJSON = summaryJson(dbPath: file.path, tzOffset: 0)
+        let partial = try JSONDecoder().decode(Summary.self, from: Data(partialJSON.utf8))
+        let gap = try XCTUnwrap(partial.nights.first)
+        XCTAssertEqual(gap.signal_gaps_s?.motion, 300)
+        XCTAssertEqual(gap.signal_gaps_s?.beats, 0)
+        XCTAssertEqual(gap.signal_gaps_s?.temperature, 0)
+        XCTAssertEqual(Array(gap.analysisStages.dropFirst(120).prefix(10)), Array(repeating: 0, count: 10))
+        XCTAssertFalse(gap.stagingComplete)
+        XCTAssertNil(gap.stages_5min)
+        XCTAssertNil(gap.efficiency)
+        let exported = HealthExport.buildSamples(partial, types: [sleep]).compactMap { $0 as? HKCategorySample }.dropFirst()
+        let from = Date(timeIntervalSince1970: 1_709_330_400 + 3600)
+        XCTAssertTrue(exported.allSatisfy { $0.endDate <= from || $0.startDate >= from.addingTimeInterval(300) })
+        XCTAssertEqual(exported.reduce(0.0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }, 28_500)
+
         XCTAssertEqual(sqlite3_exec(db, "DELETE FROM events WHERE tag = 0x60", nil, nil, nil), SQLITE_OK)
         let incomplete = summaryJson(dbPath: file.path, tzOffset: 0)
         let missing = try JSONDecoder().decode(Summary.self, from: Data(incomplete.utf8))
         let row = try XCTUnwrap(missing.nights.first)
         XCTAssertFalse(row.hasHypnogram)
         XCTAssertTrue(row.stageMessage.contains("Heartbeat intervals"))
+        XCTAssertEqual(row.signal_gaps_s?.beats, 28_800)
         XCTAssertEqual(HealthExport.buildSamples(missing, types: [sleep]).count, 1)
+    }
+
+    func testPartialGridKeepsUnknownEdgesAndLegacyChartPointsUseTheFullWindow() throws {
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        let start = 1_800_000_000.0
+        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 600)
+        night.stages_full = [1, 2, 0, 3]
+        night.stages_t0_unix = start + 300
+        XCTAssertEqual(night.stageSpan, [0.5, 0.7])
+        XCTAssertFalse(night.stagingComplete)
+        let partial = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
+            .compactMap { $0 as? HKCategorySample }.dropFirst()
+        XCTAssertEqual(partial.map { $0.startDate.timeIntervalSince1970 - start }, [300, 330, 390])
+        XCTAssertEqual(partial.map { $0.endDate.timeIntervalSince1970 - start }, [330, 360, 420])
+        night.stages_t0_unix = nil
+        night.stages_full = [1, 2]
+        XCTAssertFalse(night.stagingComplete)
+        XCTAssertEqual(night.stageSpan, [0, 0.1])
+        night.stages = night.stages_full
+        night.stages_full = nil
+        XCTAssertTrue(night.stagingComplete)
+        XCTAssertEqual(night.stageSpan, [0, 1])
+        let legacy = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
+        XCTAssertEqual((legacy.last as? HKCategorySample)?.endDate.timeIntervalSince1970, start + 600)
+    }
+
+    func testClockCorrectionMovesOnlyTheSameRecordingAndKeepsItsIdentifiers() throws {
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800)
+        night.captured_unix = 1_800_100_000
+        night.stages_full = Array(repeating: 2, count: 60)
+        func samples(_ row: NightRow) -> [HKObject] {
+            HealthExport.buildSamples(Summary(nights: [row]), types: [sleep])
+        }
+        let saved = samples(night)
+        night.start_unix = 1_799_964_000
+        night.end_unix = 1_799_965_800
+        let wanted = samples(night)
+        let changed = HealthExport.samplesToSave(wanted, existing: saved)
+        XCTAssertEqual(changed.count, 2)
+        XCTAssertTrue(changed.allSatisfy { $0.metadata?[HKMetadataKeySyncVersion] as? Int == 2 })
+        XCTAssertTrue(HealthExport.samplesToSave(wanted, existing: changed).isEmpty)
+        let ids = Set(wanted.compactMap { $0.metadata?[HKMetadataKeySyncIdentifier] as? String })
+        XCTAssertEqual(ids, Set(saved.compactMap { $0.metadata?[HKMetadataKeySyncIdentifier] as? String }))
+        let inBed: Set<String> = ["openoura.sleep.inbed.100"]
+        XCTAssertEqual(HealthExport.staleSamples(saved, wantedIDs: inBed, summary: Summary(nights: [night])).count, 1)
+        night.captured_unix = 1_800_200_000
+        XCTAssertTrue(HealthExport.samplesToSave(samples(night), existing: saved).isEmpty)
+        XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: inBed, summary: Summary(nights: [night])).isEmpty)
+    }
+
+    func testHealthIncludesNapsAndOtherSleepButSkipsRest() throws {
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var nap = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800)
+        nap.sleep_kind = "nap"
+        nap.stages_full = Array(repeating: 2, count: 60)
+        var rest = nap
+        rest.sleep_kind = "rest"
+        XCTAssertNotEqual(HealthExport.fingerprint(Summary(nights: [nap])), HealthExport.fingerprint(Summary(nights: [rest])))
+        XCTAssertTrue(HealthExport.buildSamples(Summary(nights: [rest]), types: [sleep]).isEmpty)
+        var other = nap
+        other.sleep_kind = "other"
+        other.start_ds = 40000
+        other.start_unix = 1_800_004_000
+        other.end_unix = 1_800_005_800
+        let samples = HealthExport.buildSamples(Summary(nights: [nap, other]), types: [sleep])
+        XCTAssertEqual(samples.count, 4)
+        XCTAssertTrue(HealthExport.samplesToSave(samples, existing: samples).isEmpty)
     }
 
     func testEstimatedStagesExtendBedTimeAndCorrectIntervalsOnce() throws {

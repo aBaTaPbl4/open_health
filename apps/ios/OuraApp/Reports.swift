@@ -611,7 +611,7 @@ extension Summary {
         let defaultNeedS = 8.0 * 3600.0
         var byDay: [String: Double] = [:]
         var incompleteDays = Set<String>()
-        for n in nights {
+        for n in nights where !n.isRest {
             guard let day = wakeYmd(n) else { continue }
             guard n.stagingComplete else { incompleteDays.insert(day); continue }
             let actual = Double(Sleep.asleepS(n.analysisStages,
@@ -737,13 +737,12 @@ struct Polysomnograph: View {
             let span = Double(end - start)
             return [offset / span, (offset + Double(count) * seconds) / span]
         }
-        if let blocks = night.stages_5min, !blocks.isEmpty {
+        if night.stagingComplete, let blocks = night.stages_5min, !blocks.isEmpty {
             out.append(Lane(label: "Hypnogram · 5 min", unit: "", signal: nil, stages: blocks,
                             stageSpan: stageSpan(blocks.count, 300)))
         }
         if let st = night.hypnogram, st.count > 1 {
-            let span = night.stages_t0_unix == nil ? nil : stageSpan(st.count, 30)
-            out.append(Lane(label: "Hypnogram", unit: "", signal: nil, stages: night.analysisStages, stageSpan: span))
+            out.append(Lane(label: "Hypnogram", unit: "", signal: nil, stages: night.analysisStages, stageSpan: night.stageSpan))
         }
         func sig(_ label: String, _ unit: String, _ v: [Double]?, _ color: Color,
                  _ dp: Int = 0, span: [Double]? = nil, times: [Double]? = nil,
@@ -1385,7 +1384,8 @@ struct SleepDebtDetail: View {
 struct DayAnalysisContext {
     var summary: Summary?
     var isBusy: Bool
-    var refresh: (DayAnalysisRequest) async -> String?
+    var refresh: ((DayAnalysisRequest) async -> String?)?
+    var reloadSleep: () -> Void
 }
 
 private struct DayAnalysisContextKey: EnvironmentKey {
@@ -1432,7 +1432,7 @@ struct DayReportView: View {
                         ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented).fixedSize()
-                    if let analysis { refreshButton(analysis) }
+                    if let analysis, analysis.refresh != nil { refreshButton(analysis) }
                     exportMenu
                 }
                 .padding(.leading, 12).padding(.trailing, 14).padding(.vertical, 10)
@@ -1461,6 +1461,7 @@ struct DayReportView: View {
             guard tab == .sleep,
                   !autoRefreshedDays.contains(day),
                   let analysis,
+                  let refresh = analysis.refresh,
                   !analysis.isBusy,
                   refreshing == nil,
                   let n = (analysis.summary ?? s).night(forDay: day),
@@ -1468,7 +1469,7 @@ struct DayReportView: View {
                   n.hasSignals else { return }
             autoRefreshedDays.insert(day)
             refreshing = .sleep
-            let error = await analysis.refresh(DayAnalysisRequest(day: day, kind: .sleep))
+            let error = await refresh(DayAnalysisRequest(day: day, kind: .sleep))
             if let error { refreshMessages[Tab.sleep.rawValue] = error }
             refreshing = nil
         }
@@ -1482,7 +1483,7 @@ struct DayReportView: View {
             refreshing = selected
             refreshMessages[selected.rawValue] = nil
             Task {
-                let error = await analysis.refresh(DayAnalysisRequest(day: day, kind: selected))
+                let error = await analysis.refresh?(DayAnalysisRequest(day: day, kind: selected))
                 refreshMessages[selected.rawValue] = error ?? "Analysis updated."
                 refreshing = nil
             }
@@ -1560,10 +1561,11 @@ struct SleepReport: View {
     let s: Summary
     let day: String
     @Environment(\.dayAnalysis) private var analysis
-    @State private var editingBedtime = false
+    @State private var editedPeriod: String?
+    @State private var bedtimeError: String?
     @State private var bedtimeDate = Date()
     @State private var wakeupDate = Date()
-    @State private var savingBedtime = false
+    private var savingBedtime: Bool { analysis?.isBusy == true }
 
     private static func dateFromHM(_ hm: String?) -> Date {
         let parts = (hm ?? "23:00").split(separator: ":").compactMap { Int($0) }
@@ -1580,32 +1582,22 @@ struct SleepReport: View {
 
     var body: some View {
         if let n = s.night(forDay: day) {
-            let metrics = n.hypnogram.flatMap { _ in Sleep.metrics(n.analysisStages, inBedS: n.durationS) }
+            let metrics = n.stagingComplete ? Sleep.metrics(n.analysisStages, inBedS: n.durationS) : nil
             let asleepH = metrics.map { $0.asleepMin / 60 }
 
-            // summary strip
+            Rule("Main sleep")
             HStack(alignment: .top, spacing: 0) {
                 Readout(value: n.in_bed_h.map { String(format: "%.1f h", $0) } ?? "–", caption: "in bed")
                 Readout(value: asleepH.map { String(format: "%.1f h", $0) } ?? "–", caption: "asleep")
-                Readout(value: n.efficiency.map { "\(Int($0))%" } ?? "–", caption: "efficiency")
-                Button {
-                    bedtimeDate = Self.dateFromHM(n.start)
-                    wakeupDate = Self.dateFromHM(n.end)
-                    editingBedtime.toggle()
-                } label: {
-                    Readout(value: "\(n.start ?? "–")–\(n.end ?? "–")",
-                            caption: n.isBedtimeManual ? "bedtime · edited" : "bedtime · adjust",
-                            accent: editingBedtime ? Obs.chart : Obs.ink)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Adjust bedtime and wake-up time")
+                Readout(value: n.stagingComplete ? (n.efficiency.map { "\(Int($0))%" } ?? "–") : "–", caption: "efficiency")
+                bedtimeButton(n)
             }
 
-            if editingBedtime {
+            if editedPeriod == n.id {
                 bedtimeEditor(n)
             }
 
-            if let score = n.sleep_score {
+            if n.stagingComplete, let score = n.sleep_score {
                 Rule("sleep score")
                 SleepScoreCard(score: score, breathRate: n.breath_rate)
             }
@@ -1625,6 +1617,7 @@ struct SleepReport: View {
                     .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
             }
 
+            signalCoverage(n)
             if !n.hasHypnogram || !n.stagingComplete {
                 Text(n.stageMessage)
                     .font(Obs.mono(12)).foregroundStyle(Obs.ink2).fixedSize(horizontal: false, vertical: true)
@@ -1639,12 +1632,14 @@ struct SleepReport: View {
                 stageLegend
                 Polysomnograph(night: n)
 
-                Rule("Sleep stages")
-                StageBar(n: n)
-                HStack(spacing: 16) {
-                    ForEach([("Deep", n.deep_pct), ("Light", n.light_pct), ("REM", n.rem_pct), ("Awake", n.wake_pct)], id: \.0) { name, pct in
-                        Text(name).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
-                            + Text(" \(Int(pct ?? 0))%").font(Obs.mono(11, .medium)).foregroundStyle(Obs.ink)
+                if n.stagingComplete {
+                    Rule("Sleep stages")
+                    StageBar(n: n)
+                    HStack(spacing: 16) {
+                        ForEach([("Deep", n.deep_pct), ("Light", n.light_pct), ("REM", n.rem_pct), ("Awake", n.wake_pct)], id: \.0) { name, pct in
+                            Text(name).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                                + Text(" \(Int(pct ?? 0))%").font(Obs.mono(11, .medium)).foregroundStyle(Obs.ink)
+                        }
                     }
                 }
                 if let m = metrics { clinicalGrid(m) }
@@ -1656,20 +1651,101 @@ struct SleepReport: View {
                     autonomicGrid(auto)
                 }
 
-                Rule("Sleep summary")
-                if n.stagingComplete { interpretation(n, metrics) }
+                if n.stagingComplete {
+                    Rule("Sleep summary")
+                    interpretation(n, metrics)
+                }
             } else if hasAnySeries(n) {
                 Rule("overnight signals")
                 Polysomnograph(night: n)
             }
         } else {
-            Text("No sleep recorded for this night.").font(Obs.mono(13)).foregroundStyle(Obs.ink2)
+            Text("No main sleep recorded for this day.").font(Obs.mono(13)).foregroundStyle(Obs.ink2)
+        }
+        ForEach(s.additionalSleepPeriods(forDay: day)) { period in
+            additionalPeriod(period)
+        }
+    }
+
+    @ViewBuilder
+    private func signalCoverage(_ night: NightRow) -> some View {
+        if let gaps = night.signal_gaps_s, gaps.hasGaps {
+            DisclosureGroup("Time without sensor readings") {
+                ForEach([("Heartbeat intervals", gaps.beats), ("Motion", gaps.motion),
+                         ("Temperature", gaps.temperature)], id: \.0) { label, seconds in
+                    LabeledContent(label, value: String(format: "%d min %02d s", seconds / 60, seconds % 60))
+                }
+                Text("Open Oura checks each 30-second interval. The ring can still report sleep stages during a gap.")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+        }
+    }
+
+    private func additionalPeriod(_ n: NightRow) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Rule(n.isRest ? "Rest" : (n.isNap ? "Nap" : "Other sleep"))
+            HStack(alignment: .top, spacing: 0) {
+                Readout(value: "\(Int((n.durationS / 60).rounded())) min", caption: "in bed")
+                if !n.isRest && n.hasHypnogram && n.stagingComplete {
+                    let asleep = Sleep.asleepS(n.analysisStages, inBedS: n.durationS)
+                    Readout(value: "\(Int((Double(asleep) / 60).rounded())) min", caption: "asleep")
+                    Readout(value: n.efficiency.map { "\(Int($0))%" } ?? "–", caption: "efficiency")
+                }
+                bedtimeButton(n)
+            }
+            if editedPeriod == n.id { bedtimeEditor(n) }
+            if !n.isRest {
+                if n.hasHypnogram {
+                    Text(n.stageLabel).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                    HypnoCanvas(stages: n.analysisStages, span: n.stageSpan).frame(height: 56)
+                    if n.stagingComplete { StageBar(n: n) }
+                }
+                signalCoverage(n)
+                if !n.hasHypnogram || !n.stagingComplete {
+                    Text(n.stageMessage)
+                        .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                }
+            }
+        }
+    }
+
+    private func bedtimeButton(_ n: NightRow) -> some View {
+        Button {
+            bedtimeDate = Self.dateFromHM(n.start)
+            wakeupDate = Self.dateFromHM(n.end)
+            bedtimeError = nil
+            editedPeriod = editedPeriod == n.id ? nil : n.id
+        } label: {
+            Readout(value: "\(n.start ?? "–")–\(n.end ?? "–")",
+                    caption: n.isBedtimeManual ? "bedtime · edited" : "bedtime · adjust",
+                    accent: editedPeriod == n.id ? Obs.chart : Obs.ink)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Adjust bedtime and wake-up time")
+    }
+
+    private func saveBedtime(_ n: NightRow, reset: Bool) {
+        do {
+            if reset {
+                try BedtimeOverrideStore.clear(forNightKey: n.date ?? day, night: n, dbPath: nil)
+            } else {
+                try BedtimeOverrideStore.set(startHM: Self.hmFromDate(bedtimeDate),
+                                             endHM: Self.hmFromDate(wakeupDate),
+                                             forNightKey: n.date ?? day, night: n, dbPath: nil)
+            }
+            editedPeriod = nil
+            analysis?.reloadSleep()
+        } catch {
+            bedtimeError = "Could not save this period. Try again. \(error.localizedDescription)"
         }
     }
 
     @ViewBuilder private func bedtimeEditor(_ n: NightRow) -> some View {
-        let nightKey = n.date ?? day
         VStack(alignment: .leading, spacing: 10) {
+            if let bedtimeError {
+                Text(bedtimeError).font(Obs.mono(11)).foregroundStyle(Obs.bad)
+            }
             HStack(spacing: 16) {
                 HStack(spacing: 6) {
                     Text("BEDTIME").font(Obs.mono(9)).tracking(1.1).foregroundStyle(Obs.ink2)
@@ -1687,15 +1763,7 @@ struct SleepReport: View {
             }
             HStack(spacing: 12) {
                 Button {
-                    let startHM = Self.hmFromDate(bedtimeDate)
-                    let endHM = Self.hmFromDate(wakeupDate)
-                    savingBedtime = true
-                    Task {
-                        try? BedtimeOverrideStore.set(startHM: startHM, endHM: endHM, forNightKey: nightKey, night: n)
-                        _ = await analysis?.refresh(DayAnalysisRequest(day: day, kind: .sleep))
-                        savingBedtime = false
-                        editingBedtime = false
-                    }
+                    saveBedtime(n, reset: false)
                 } label: {
                     Text(savingBedtime ? "saving…" : "apply")
                         .font(Obs.mono(11, .medium))
@@ -1708,13 +1776,7 @@ struct SleepReport: View {
 
                 if n.isBedtimeManual || n.raw_start != nil {
                     Button {
-                        savingBedtime = true
-                        Task {
-                            try? BedtimeOverrideStore.clear(forNightKey: nightKey, night: n)
-                            _ = await analysis?.refresh(DayAnalysisRequest(day: day, kind: .sleep))
-                            savingBedtime = false
-                            editingBedtime = false
-                        }
+                        saveBedtime(n, reset: true)
                     } label: {
                         Text("reset\(n.raw_start.map { " (\($0)–\(n.raw_end ?? ""))" } ?? "")")
                             .font(Obs.mono(11))
@@ -1727,7 +1789,7 @@ struct SleepReport: View {
                 }
 
                 Button {
-                    editingBedtime = false
+                    editedPeriod = nil
                 } label: {
                     Text("cancel").font(Obs.mono(11)).foregroundStyle(Obs.muted)
                 }
@@ -1866,7 +1928,7 @@ struct ActivityReport: View {
         }
 
         Rule("movement across the day")
-        MetProfile(timeline: s.wakingActivityTimeline(for: day))
+        MetProfile(timeline: s.wakingActivityTimeline(for: day, now: Date()))
 
         let bucketMin = prof.isEmpty ? 15.0 : 24.0 * 60.0 / Double(prof.count)
         let activeMin = Double(prof.filter { $0 >= 3 }.count) * bucketMin

@@ -152,6 +152,9 @@ flowchart LR
 The iOS build uses `build_summary_with_sleep` through `summary_json`. The web and Android apps keep their existing sleep paths.
 The shared summary includes direct oxygen packets and daily readiness estimates.
 Only the iPhone app in this fork displays readiness and exports direct oxygen readings to Apple Health.
+The shared summary also classifies sleep periods and reports possible recording gaps.
+The iPhone report shows all periods and the missing time for each sleep signal.
+The iPhone profile lets users change the daytime window. The web and Android interfaces do not include these controls.
 See the [iPhone fork review](iphone-fork-review.md) for limits and attribution.
 
 ### Background sync on iOS
@@ -174,6 +177,8 @@ The app also checks the ring when you open it. Manual sync remains available.
 The app requests extra attempts between 22:00 and 06:00 local time. It requests at least 45 minutes between extra attempts.
 When a saved connection fails, the app can search again for the same paired ring.
 The app can send new sleep stages in the background. It reconciles earlier intervals when you open the app.
+The **Sync Ring** action in Apple Shortcuts uses the same paired ring and export permissions.
+It preserves both schedules and skips the connection if a sync is already active.
 
 To enable background sync by default in a personal build, set `OPEN_OURA_BACKGROUND_SYNC` to `YES` in Xcode.
 The app keeps the user's choice if they change this setting in their profile.

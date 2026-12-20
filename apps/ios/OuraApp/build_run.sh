@@ -27,6 +27,7 @@ xcrun -sdk iphonesimulator swiftc \
     "$GEN/oura_core.swift" "$APPDIR/Theme.swift" "$APPDIR/OuraApp.swift" \
     "$APPDIR/Models.swift" "$APPDIR/Core.swift" "$APPDIR/Components.swift" "$APPDIR/Reports.swift" \
     "$APPDIR/BLETransport.swift" "$APPDIR/RingSync.swift" "$APPDIR/ProfileSettings.swift" \
+    "$APPDIR/BackgroundRingSync.swift" "$APPDIR/SyncRingIntent.swift" \
     "$APPDIR/ModelProgress.swift" "$APPDIR/Diagnostics.swift" "$APPDIR/HealthExport.swift" "$APPDIR/DayExport.swift" "$APPDIR/WorkCoordinator.swift" \
     "$APPDIR/HeartRate.swift" "$APPDIR/RawData.swift" "$APPDIR/ResearchExport.swift" "$BUILD/CrashCatch.o" \
     -L "$XCF" -loura_core -lsqlite3 \
@@ -36,6 +37,8 @@ xcrun -sdk iphonesimulator swiftc \
 # and `simctl launch $BUNDLE_ID` fails with "returned nil" (FBSOpenApplication code 4).
 cp "$APPDIR/Info.plist" "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:0 $BUNDLE_ID.ring-refresh" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:1 $BUNDLE_ID.ring-overnight" "$APP/Info.plist"
 VER=$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)"/\1/p' "$APPDIR/project.yml")
 BUILDNO=$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *"\(.*\)"/\1/p' "$APPDIR/project.yml")
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VER:-0}" "$APP/Info.plist"

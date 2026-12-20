@@ -32,6 +32,7 @@ const ANCHOR_AGREEMENT_FRACTION: f64 = 0.02;
 // A few hours tolerate clock corrections/timezone setup without allowing a replayed
 // pre-reboot high ds value to fabricate weeks of future data.
 const FUTURE_SLACK_S: f64 = 6.0 * 3600.0;
+const BOOT_AFTER_ANCHOR_DS: i64 = 60 * 10;
 
 /// Why an event or sleep window could not be placed on the calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,6 +145,13 @@ enum Bracket {
     },
     /// The counter advanced faster than wall time: untrustworthy.
     Erratic,
+}
+
+pub(super) struct RecordingGap {
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub missing_seconds: f64,
+    pub restart: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -312,14 +320,12 @@ impl RingClock {
                 Bracket::Stalled { before, after } => {
                     let late = after.1 as f64 - (after.0 - ds) as f64 / 10.0;
                     let early = before.1 as f64 + (ds - before.0) as f64 / 10.0;
-                    // A ring_start between the anchors marks the stall exactly; without
-                    // one, the download time tells which side an event sits on (wrong
-                    // when pre-stall events were only downloaded after the stall).
+                    // A ring can record its first time sync just before the restart event.
                     let boots: Vec<_> = epoch
                         .boots
                         .iter()
                         .copied()
-                        .filter(|b| *b > before.0 && *b <= after.0)
+                        .filter(|b| *b > before.0 && *b <= after.0 + BOOT_AFTER_ANCHOR_DS)
                         .collect();
                     let first = boots.iter().min().copied();
                     let boot = boots.iter().max().copied();
@@ -412,6 +418,51 @@ impl RingClock {
                     .max()
                     .expect("events is non-empty")
             })
+    }
+
+    pub(super) fn recording_gaps(&self) -> Vec<RecordingGap> {
+        let mut gaps = Vec::new();
+        for epoch in &self.epochs {
+            let use_phone = epoch.ring_anchors.len() < 2;
+            let anchors = if use_phone {
+                &epoch.anchors
+            } else {
+                &epoch.ring_anchors
+            };
+            for pair in anchors.windows(2) {
+                let Bracket::Stalled { before, after } = Self::bracket(pair, pair[0].0.saturating_add(1)) else {
+                    continue;
+                };
+                if before.1 <= 0 || after.1 > epoch.capture_max.saturating_add(FUTURE_SLACK_S as i64)
+                {
+                    continue;
+                }
+                let mut boots = epoch
+                    .boots
+                    .iter()
+                    .copied()
+                    .filter(|&ds| before.0 < ds && ds <= after.0 + BOOT_AFTER_ANCHOR_DS);
+                let first = boots.next();
+                // A stale phone timestamp alone cannot establish a gap.
+                if use_phone && first.is_none() {
+                    continue;
+                }
+                let (start_unix, end_unix, restart) = match (first, boots.next()) {
+                    (Some(boot), None) => {
+                        let ds = boot.min(after.0);
+                        (before.1 + (ds - before.0) / 10, after.1 - (after.0 - ds) / 10, true)
+                    }
+                    _ => (before.1, after.1, false),
+                };
+                gaps.push(RecordingGap {
+                    start_unix,
+                    end_unix,
+                    missing_seconds: (after.1 - before.1) as f64 - (after.0 - before.0) as f64 / 10.0,
+                    restart,
+                });
+            }
+        }
+        gaps
     }
 
     /// Compute trustworthy wall-clock history metrics from dated observations
@@ -735,6 +786,23 @@ mod tests {
         );
         let late = clock.resolve(25_000_000, captured);
         assert!((late.unix - (after.1 as f64 - (after.0 - 25_000_000) as f64 / 10.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn late_restart_event_keeps_sleep_before_the_gap() {
+        let captured = 1_700_100_100;
+        for (delay, expected) in [(1, 1_700_000_400.0), (600, 1_700_000_400.0), (601, 1_700_099_500.0)] {
+            let clock = RingClock::from_events(&[
+                event(1000, 0x42, r#"{"unix_time":1700000000}"#, 1_700_000_000),
+                event(5000, 1, "{}", captured),
+                event(10000, 0x42, r#"{"unix_time":1700100000}"#, captured),
+                event(10000 + delay, 0x41, "{}", captured),
+            ]);
+            let sleep = clock.resolve(5000, captured);
+            assert_eq!(sleep.source, ClockSource::Anchor);
+            assert_eq!(sleep.unix, expected);
+            assert_eq!(clock.resolve(10000, captured).unix, 1_700_100_000.0);
+        }
     }
 
     #[test]

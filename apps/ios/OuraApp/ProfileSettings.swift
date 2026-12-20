@@ -7,6 +7,8 @@ private struct EditableProfile {
     var heightCm: Double
     var weightKg: Double
     var ringSize: Double
+    var daytimeStart: Date
+    var daytimeEnd: Date
 
     init(_ profile: Profile?) {
         sex = profile?.sex ?? "M"
@@ -14,7 +16,21 @@ private struct EditableProfile {
         heightCm = (profile?.height_m ?? 1.78) * 100
         weightKg = profile?.weight_kg ?? 75
         ringSize = profile?.ring_size ?? 10
+        daytimeStart = Self.time(profile?.daytime_start_hour ?? 5)
+        daytimeEnd = Self.time(profile?.daytime_end_hour ?? 22)
     }
+
+    private static func time(_ hour: Double) -> Date {
+        let minute = Int((hour * 60).rounded())
+        return Calendar.current.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: Date()) ?? Date()
+    }
+
+    static func hour(_ date: Date) -> Double {
+        let clock = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return Double(clock.hour ?? 0) + Double(clock.minute ?? 0) / 60
+    }
+
+    var validDaytime: Bool { Self.hour(daytimeStart) != Self.hour(daytimeEnd) }
 }
 
 private enum ProfileStore {
@@ -24,6 +40,8 @@ private enum ProfileStore {
         let object: [String: Any] = [
             "sex": p.sex, "age": p.age, "height_m": p.heightCm / 100,
             "weight_kg": p.weightKg, "ring_size": p.ringSize,
+            "daytime_start_hour": EditableProfile.hour(p.daytimeStart),
+            "daytime_end_hour": EditableProfile.hour(p.daytimeEnd),
         ]
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: url, options: .atomic)
@@ -130,6 +148,19 @@ struct ProfileSettingsView: View {
                 }
 
                 Section {
+                    DatePicker("Daytime starts", selection: $profile.daytimeStart, displayedComponents: .hourAndMinute)
+                    DatePicker("Daytime ends", selection: $profile.daytimeEnd, displayedComponents: .hourAndMinute)
+                } header: {
+                    Text("Sleep schedule")
+                } footer: {
+                    if profile.validDaytime {
+                        Text("The app counts extra sleep within these hours as a nap. For shift work, your day can cross midnight.")
+                    } else {
+                        Text("Choose different start and end times.")
+                    }
+                }
+
+                Section {
                     Button {
                         importing = true; message = nil
                         HealthProfileImporter.load { result in
@@ -217,6 +248,7 @@ struct ProfileSettingsView: View {
                             dismiss()
                         } catch { message = "Could not save: \(error.localizedDescription)" }
                     }
+                    .disabled(!profile.validDaytime)
                 }
             }
         }

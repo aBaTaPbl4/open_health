@@ -69,7 +69,7 @@ struct DayExport: Encodable {
         switch kind {
         case .sleep:
             guard let n = s.night(forDay: day) else { return }
-            let metrics = n.hypnogram.flatMap { _ in Sleep.metrics(n.analysisStages, inBedS: n.durationS) }
+            let metrics = n.stagingComplete ? Sleep.metrics(n.analysisStages, inBedS: n.durationS) : nil
             var autonomic: Autonomic?
             if n.hypnogram != nil {
                 let a = Sleep.autonomic(night: n, stages: n.analysisStages)
@@ -81,7 +81,7 @@ struct DayExport: Encodable {
         case .activity:
             activity = ActivitySection(daily: s.activity_daily[day],
                                 profile_met: s.activity_profile[day] ?? [],
-                                timeline: Timeline(s.wakingActivityTimeline(for: day)),
+                                timeline: Timeline(s.wakingActivityTimeline(for: day, now: Date())),
                                 workouts: s.workoutsOn(day),
                                 model_errors: s.modelErrors.filter { $0.contains(day) })
         }

@@ -34,12 +34,14 @@ The [community model](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e32
 Its author compared results with the Oura app for one person. This comparison does not establish accuracy for other people.
 
 - The model needs timed heartbeat intervals and amplitudes (`0x60`), motion (`0x72`) and temperature (`0x75`).
-- The app checks each signal for gaps over 30 minutes. Shorter gaps can affect the estimate, especially near bedtime and waking.
+- The model requires all three signals. A gap over 30 minutes in any required signal can prevent a prediction.
+- The report counts 30-second intervals without readings. Its totals include only the time inside the sleep period.
+- The app leaves estimated stages blank during missing intervals. Complete ring stages still take priority.
 - The app scores recent nights first. It can process older nights during later syncs.
 - The app keeps the results in a local cache. A database reset clears that cache.
 - The app maps light sleep to Core. It exports Deep, REM and Awake separately. Unknown intervals stay empty.
 - Apple Health can receive time in bed before stages arrive. The app checks prior intervals again when it opens.
-- Readiness uses the longest qualifying sleep of at least three hours per wake date. The score stays in Open Oura.
+- Readiness uses the main sleep if it lasts at least three hours. The score stays in Open Oura.
 
 [Apple documents the sleep categories](https://developer.apple.com/documentation/healthkit/hkcategoryvaluesleepanalysis).
 [iOS chooses the actual start time](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate) for each background request.
@@ -47,21 +49,56 @@ Its author compared results with the Oura app for one person. This comparison do
 The [alternate sideload build](https://github.com/ProtsakArtem/open_health/blob/7c52dc0fdb272d907b67949497e303e240b950ab/apps/ios/OuraApp/HealthExport.swift) disables Apple Health for that configuration.
 Keep the [signed iPhone release procedure](../apps/ios/PHONE_RELEASE.md) for this fork.
 
-## Recommended next changes
+## Six changes from other forks
 
-| Rank | Idea and source | What to verify before adoption |
+| Area | Idea and source | How this fork uses it |
 | --- | --- | --- |
-| 1 | [Show signal coverage and gaps](https://github.com/richardmeyer2003/open_health/commit/3c77f785f1f570ccd136a685edcdf6fbd22e5abe) | Show missing minutes for each signal. Check that the chart and Apple Health agree at the edges of a partial night. |
-| 2 | [Recover correct dates after battery loss](https://github.com/sammcgeown/open_health/commit/d76ba30ba3431f08c0fca3dbe7466fa183b724e2) | Test sleep on both sides of a ring restart. Verify dates and duplicate prevention before changing saved records. |
-| 3 | [Separate naps and main sleep](https://github.com/dre-calderon/open_health/commit/1e2a5f7822e5bb35ec4f7fc2d1ac13f9e9df0110) | Test naps, split nights and shift work. Keep short rest periods out of the readiness baseline. |
-| 4 | [Add a Sync Ring action to Shortcuts](https://github.com/richardmeyer2003/open_health/blob/3c77f785f1f570ccd136a685edcdf6fbd22e5abe/apps/ios/OuraApp/SyncRingIntent.swift) | Try a wake alarm automation. Check locked phone behavior and overlap with a scheduled sync. |
-| 5 | [Warn about battery and recording gaps](https://github.com/hsu3046/open_health/commit/346513b67dd916f4d4bb1c8302ea361eb9246a61) | Check Ring 4 events first. The original report concerns a Gen 3 ring. |
-| 6 | [Shorten Bluetooth sync](https://github.com/Archetypically/open_health/commit/3353b5704c41865191f2b7d8388759ad466c9438) | Compare event counts and elapsed time on Ring 4. Reject changes that lose late packets. |
+| 1 | [Show signal coverage and gaps](https://github.com/richardmeyer2003/open_health/commit/3c77f785f1f570ccd136a685edcdf6fbd22e5abe) | **Time without sensor readings** shows the missing duration for heartbeat intervals, motion and temperature. Charts and Apple Health use the same stage times. |
+| 2 | [Recover dates after battery loss](https://github.com/sammcgeown/open_health/commit/d76ba30ba3431f08c0fca3dbe7466fa183b724e2) | A restart within one minute after a new clock reference can explain an earlier gap. The app preserves sleep dates before that gap. |
+| 3 | [Separate naps and main sleep](https://github.com/dre-calderon/open_health/commit/1e2a5f7822e5bb35ec4f7fc2d1ac13f9e9df0110) | The sleep report lists each period. The default daytime window runs from 05:00 to 22:00. Shift workers can select hours across midnight. |
+| 4 | [Sync Ring in Shortcuts](https://github.com/richardmeyer2003/open_health/commit/9091bdfa93a7ff5ed239db8963a0250583080692) | The action checks for a paired ring and an active sync. It uses existing Apple Health permissions. |
+| 5 | [Battery and recording alerts](https://github.com/hsu3046/open_health/commit/346513b67dd916f4d4bb1c8302ea361eb9246a61) | The home screen shows recent alerts. Device shows 14 days. The app reports 0% readings and possible gaps without inferring the cause. |
+| 6 | [Shorter Bluetooth sync](https://github.com/Archetypically/open_health/commit/3353b5704c41865191f2b7d8388759ad466c9438) | The app removes one duplicate request. The [ring client](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/crates/oura-link/src/client.rs#L503-L655) still checks for late events. |
+
+### Sleep periods
+
+The app groups sleep by wake date. It prefers the longest sleep outside the daytime window that lasts at least three hours.
+Otherwise, it selects the longest sleep on that day. Remaining periods inside the daytime window count as naps.
+The report labels other sleep separately. Periods under 15 minutes or with only awake stages count as rest.
+
+The app includes naps and other sleep in Apple Health. It skips new sleep entries for rest.
+If a later edit changes a sleep period to rest, the app keeps earlier Health entries.
+When a clock correction moves a full recording, the app checks its source before replacing intervals.
+Older entries without a matching source can keep their previous times.
+
+### Sync after an alarm
+
+```mermaid
+flowchart LR
+    A[Stop alarm] --> B[Personal automation]
+    B --> C[Sync Ring]
+    C --> D[Paired ring]
+    D --> E[Local analysis]
+    E -->|With permission| F[Apple Health]
+```
+
+1. Open Open Oura and sync the paired ring once.
+2. To allow sync while locked, enable **Background sync**. Unlock the phone once after each restart.
+3. In Shortcuts, create a personal automation. Choose **Alarm** and **Is Stopped**.
+4. Select the wake alarm. Choose **Run Immediately** if available.
+5. Add **Open Oura > Sync Ring**. Save the automation.
+6. Stop the selected alarm and check the last sync time in Open Oura.
+
+The shortcut has a 25-second time limit. If the first sync needs longer, open the app and sync again.
+See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833f/ios) and [automatic execution](https://support.apple.com/guide/shortcuts/apd602971e63/ios).
 
 ## Verification
 
 - The Rust tests cover complete and partial ring stages, missing inputs, cache reuse, oxygen packets and readiness history.
 - The iOS simulator test uses eight synthetic hours. It checks 960 intervals, HealthKit sample duration, oxygen and readiness.
+- A second test removes five minutes of motion readings. The corresponding 300 seconds stay empty in the exported stages.
+- The test ring returns a late sleep event after it reports zero remaining bytes. The local store retains the event.
+- Actual Bluetooth timing, alarm triggers and Ring 4 behavior after battery loss still require a physical device.
 - The motion test uses three synthetic packet pairs. It checks nine output rows with eleven finite values each.
 - The standard iPhone build excludes the external motion decoder. The test does not establish compatibility with a specific Ring 4.
 - The simulator constructs HealthKit samples. A physical phone must verify actual writes, background timing and overnight sensor coverage.

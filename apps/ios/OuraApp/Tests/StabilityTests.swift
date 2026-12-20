@@ -601,6 +601,25 @@ final class StabilityTests: XCTestCase {
         try events.validate()
     }
 
+    func testLateRestartEventKeepsSleepBeforeTheGap() throws {
+        let url = try fixture()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        let sql = """
+        DELETE FROM events;
+        INSERT INTO events VALUES (1,1000,66,'{"unix_time":1700000000}',1700000000,NULL);
+        INSERT INTO events VALUES (2,5000,1,'{}',1700100100,NULL);
+        INSERT INTO events VALUES (3,10000,66,'{"unix_time":1700100000}',1700100100,NULL);
+        INSERT INTO events VALUES (4,10001,65,'{}',1700100100,NULL);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let clock = EventStore.RingClock(events: try EventStore.decodedEvents(dbPath: url.path))
+        XCTAssertEqual(clock.resolve(5000, capturedUnix: 1700100100).unix, 1700000400)
+        XCTAssertEqual(clock.resolve(10000, capturedUnix: 1700100100).unix, 1700100000)
+    }
+
     func testMultipleRebootsLeaveMiddleUndated() throws {
         let url = try fixture()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -797,11 +816,11 @@ final class StabilityTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let dbPath = tmpDir.appendingPathComponent("oura.db").path
-        try BedtimeOverrideStore.set(startHM: "23:45", endHM: "08:15", forNightKey: "2026-10-05", dbPath: dbPath)
+        try BedtimeOverrideStore.set(startHM: "23:45", endHM: "08:15", forNightKey: "2026-10-05", night: nil, dbPath: dbPath)
         let loaded = BedtimeOverrideStore.load(dbPath: dbPath)
         XCTAssertEqual(loaded["2026-10-05"]?.start, "23:45")
         XCTAssertEqual(loaded["2026-10-05"]?.end, "08:15")
-        try BedtimeOverrideStore.clear(forNightKey: "2026-10-05", dbPath: dbPath)
+        try BedtimeOverrideStore.clear(forNightKey: "2026-10-05", night: nil, dbPath: dbPath)
         XCTAssertNil(BedtimeOverrideStore.load(dbPath: dbPath)["2026-10-05"])
     }
 

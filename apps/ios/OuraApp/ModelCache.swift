@@ -94,7 +94,8 @@ enum ModelCacheStore {
     // ambiguous multi-reboot stall intervals.
     // 10: Oura Gen 4 0x75 sleep_temp_event, 0x60/0x80 IBI deduplication, and N3 deep
     // sleep recovery.
-    static let version = 11
+    // Recalculate dates for nights before a restart that follows a time sync.
+    static let version = 12
     static let cvaFile = "cva-model-cache.json"
     static let illnessFile = "illness-model-cache.json"
     static let activityFile = "activity-model-cache.json"
