@@ -1598,16 +1598,8 @@ public func rmssd(ibiMs: [UInt16]) -> Double {
 })
 }
 /**
- * The full dashboard summary — the SAME `build_summary()` JSON the web client
- * renders, computed from the synced SQLite DB. `tz_offset` is hours from UTC.
- *
- * Models (sleep hypnogram / cardiovascular age / activity sessions) use a
- * [`oura_summary::ModelRunner`]; on-device we'll pass the `.ptl` torch runner.
- * For now [`oura_summary::NoModelRunner`] yields the signal-derived panels
- * (vitals, cardio trend, activity profile, device & data-health, digest) — most
- * of the dashboard — with model fields null until the torch runner is wired.
- *
- * Returns the summary JSON string, or `{ "error": "…" }`.
+ * Returns the dashboard summary as JSON. The time offset uses hours from UTC.
+ * On iOS, the built-in model can estimate missing sleep stages.
  */
 public func summaryJson(dbPath: String, tzOffset: Int64) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -1663,7 +1655,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_rmssd() != 51404) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_func_summary_json() != 27782) {
+    if (uniffi_oura_core_checksum_func_summary_json() != 40477) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {
