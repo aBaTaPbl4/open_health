@@ -28,10 +28,12 @@
 	<array>
 		<string>bluetooth-central</string>
 		<string>fetch</string>
+		<string>processing</string>
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).ring-refresh</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).ring-overnight</string>
 	</array>
 	<key>OpenOuraBackgroundSyncDefault</key>
 	<string>$(OPEN_OURA_BACKGROUND_SYNC)</string>
@@ -42,7 +44,7 @@
 	<key>NSHealthShareUsageDescription</key>
 	<string>Open Oura can read selected Apple Health data to compare it with your ring metrics on-device.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Open Oura uses write access only when you choose to export ring-derived sleep, activity, and heart measurements to Apple Health.</string>
+	<string>Open Oura can save sleep stages, including estimates, blood oxygen, heart measurements and activity to Apple Health with your permission.</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

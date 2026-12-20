@@ -12,7 +12,9 @@
 //! *render* it: web `dashboard/web/app.js`, iOS `apps/ios/OuraApp/OuraApp.swift`. See
 //! `docs/clients.md`.
 
+mod community_sleep;
 pub mod hourly_hr;
+mod readiness;
 pub mod research_export;
 pub mod ring_time;
 pub mod sleep_score;
@@ -496,6 +498,17 @@ fn spo2_pct(r: f64) -> f64 {
     oura_analysis::ported::spo2::spo2_simple(r, 105.2, -5.1, -13.4).clamp(85.0, 100.0)
 }
 
+// Keep the existing display range for direct Gen3 and Ring 4 readings.
+fn direct_spo2(packet: &Value) -> impl Iterator<Item = f64> + '_ {
+    packet["spo2_percent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter(|value| (70..=100).contains(value))
+        .map(|value| value as f64)
+}
+
 fn mean(v: &[f64]) -> Option<f64> {
     (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
 }
@@ -544,6 +557,8 @@ struct Night {
     temp_start_ds: Option<i64>,
     temp_end_ds: Option<i64>,
     spo2: Vec<f64>,
+    spo2_packets: Vec<Value>,
+    staging_issue: Option<&'static str>,
     motion: Vec<f64>,
     // timestamped (time_ds, value) HRV/HR samples for stage-resolved autonomics — the
     // flat `rmssd`/`hr` vecs above drop timing, which we need to map each sample to its
@@ -559,6 +574,26 @@ struct Night {
     /// (`sleep_period_information_2.breath`) — only windows it scored as sleep, since
     /// an awake breath rate is not the biomarker. One of the four Symptom Radar inputs.
     breath: Vec<f64>,
+}
+
+impl Night {
+    fn add_direct_spo2(&mut self, packet: &Value, ds: i64, captured: i64, unix: f64) {
+        let readings: Vec<_> = direct_spo2(packet).collect();
+        let Some(percent) = mean(&readings) else {
+            return;
+        };
+        // A direct reading replaces this night's R estimates, regardless of packet order.
+        if self.spo2_packets.is_empty() {
+            self.spo2.clear();
+            self.spo2_t.clear();
+        }
+        // The firmware supplies one timestamp for the entire packet.
+        self.spo2_packets.push(json!({
+            "ring_ds": ds, "captured_unix": captured, "unix": unix, "percent": percent,
+        }));
+        self.spo2_t.extend(readings.iter().map(|&p| (ds, p)));
+        self.spo2.extend(readings);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -785,27 +820,29 @@ fn ring_hypnograms(
         if !painted {
             continue;
         }
-        let share = |code: i64| {
-            let n = stages.iter().filter(|&&c| c == code).count();
-            (n as f64 / stages.len() as f64 * 1000.0).round() / 10.0
-        };
-        let asleep = stages.iter().filter(|&&c| (1..=3).contains(&c)).count();
-        let complete = stages.iter().all(|c| (1..=4).contains(c));
         out.push((
             (night.start_ds, night.captured_unix),
-            json!({
-                "start_ds": night.start_ds,
-                "stages": stages,
-                "deep_pct": share(1),
-                "light_pct": share(2),
-                "rem_pct": share(3),
-                "wake_pct": share(4),
-                "efficiency_pct": complete.then(|| (asleep as f64 / stages.len() as f64 * 1000.0).round() / 10.0),
-                "source": "ring",
-            }),
+            hypnogram(night.start_ds, &stages, "ring"),
         ));
     }
     out
+}
+
+fn hypnogram(start_ds: i64, stages: &[i64], source: &str) -> Value {
+    let percent = |n: usize| (n as f64 / stages.len() as f64 * 1000.0).round() / 10.0;
+    let share = |code| percent(stages.iter().filter(|&&c| c == code).count());
+    let asleep = stages.iter().filter(|&&c| (1..=3).contains(&c)).count();
+    let complete = stages.iter().all(|c| (1..=4).contains(c));
+    json!({
+        "start_ds": start_ds,
+        "stages": stages,
+        "deep_pct": share(1),
+        "light_pct": share(2),
+        "rem_pct": share(3),
+        "wake_pct": share(4),
+        "efficiency_pct": complete.then(|| percent(asleep)),
+        "source": source,
+    })
 }
 
 fn interp_series_at_ds(pts: &[(i64, f64)], ds: i64) -> f64 {
@@ -2068,14 +2105,21 @@ fn make_digest(hrv: &VitalStat, rhr: &VitalStat) -> String {
     s
 }
 
-/// Assemble the full dashboard summary as a JSON value. The torch models are
-/// supplied by `runner` (Python subprocess on desktop, `.ptl` on-device).
+/// Build the dashboard summary with the selected model runner.
 pub fn build_summary(
     db: &Path,
     tz: impl Into<OffsetHours>,
     runner: &dyn ModelRunner,
 ) -> Result<Value> {
-    let tz = tz.into().0;
+    summarize(db, tz.into().0, runner, false)
+}
+
+/// Estimate missing sleep stages when the ring provides enough sensor data.
+pub fn build_summary_with_sleep(db: &Path, tz: impl Into<OffsetHours>) -> Result<Value> {
+    summarize(db, tz.into().0, &NoModelRunner, true)
+}
+
+fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool) -> Result<Value> {
     anyhow::ensure!(
         tz.is_finite() && (-24.0..=24.0).contains(&tz),
         "invalid UTC offset"
@@ -2121,16 +2165,11 @@ pub fn build_summary(
     // sweeps in an older epoch that happens to share a high raw ds.
     let recent_cut_unix = anchor_unix as f64 - 10.0 * 86_400.0;
     let name_of = |tag: u8| oura_protocol::events::event_name(tag);
-    // Gen3 (Horizon) rings report SpO2 as a direct percentage in `spo2_event` and
-    // never emit `spo2_r_pi_event`. Use it only when no R/PI events exist, so a
-    // ring that emits both is never counted twice.
-    let gen3_spo2 = !events
-        .iter()
-        .any(|(_, tag, _, _)| name_of(*tag) == "spo2_r_pi_event");
     for (ds, tag, jstr, cu) in &events {
         let n = name_of(*tag);
-        let dated = is_dated(*ds, *cu);
-        if dated && unix_s_at(*ds, *cu) >= recent_cut_unix {
+        let packet_time = clock.resolve(*ds, *cu);
+        let dated = packet_time.source != ring_time::ClockSource::Undated;
+        if dated && packet_time.unix >= recent_cut_unix {
             present_recent.insert(n);
         }
         if !dated && n != "bedtime_period" {
@@ -2179,13 +2218,19 @@ pub fn build_summary(
                 }
             }
         }
-        if matches!(
-            n,
-            "sleep_acm_period"
-                | "sleep_temp_event"
-                | "spo2_r_pi_event"
-                | "sleep_period_information_2"
-        ) {
+        let direct_oxygen = n == "spo2_event"
+            && packet_time.source.is_dated()
+            && packet_time.unix > 0.0
+            && serde_json::from_str::<Value>(jstr).is_ok_and(|v| direct_spo2(&v).next().is_some());
+        if direct_oxygen
+            || matches!(
+                n,
+                "sleep_acm_period"
+                    | "sleep_temp_event"
+                    | "spo2_r_pi_event"
+                    | "sleep_period_information_2"
+            )
+        {
             sleep_support.push((*ds, *cu));
         }
         if n == "sleep_period_information_2" {
@@ -2319,7 +2364,8 @@ pub fn build_summary(
             .map(|(idx, _)| idx)
     };
     for (ds, tag, jstr, cu) in &events {
-        if !is_dated(*ds, *cu) {
+        let packet_time = clock.resolve(*ds, *cu);
+        if packet_time.source == ring_time::ClockSource::Undated {
             continue;
         }
         let Some(idx) = find_night(*ds, *cu, &nights) else {
@@ -2385,7 +2431,7 @@ pub fn build_summary(
                     );
                 }
             }
-            "spo2_r_pi_event" => {
+            "spo2_r_pi_event" if nights[idx].spo2_packets.is_empty() => {
                 if let Some(a) = v["r"].as_array() {
                     let pcts: Vec<f64> = a
                         .iter()
@@ -2397,17 +2443,12 @@ pub fn build_summary(
                     nights[idx].spo2.extend(pcts);
                 }
             }
-            "spo2_event" if gen3_spo2 => {
-                if let Some(a) = v["spo2_percent"].as_array() {
-                    // 1 Hz percentages; 0 and >100 (e.g. 101) are not valid readings.
-                    let pcts: Vec<f64> = a
-                        .iter()
-                        .filter_map(|x| x.as_f64())
-                        .filter(|&x| (70.0..=100.0).contains(&x))
-                        .collect();
-                    nights[idx].spo2_t.extend(pcts.iter().map(|&p| (*ds, p)));
-                    nights[idx].spo2.extend(pcts);
-                }
+            "spo2_event"
+                if packet_time.source.is_dated()
+                    && packet_time.unix > 0.0
+                    && (nights[idx].start_ds..=nights[idx].end_ds).contains(ds) =>
+            {
+                nights[idx].add_direct_spo2(&v, *ds, *cu, packet_time.unix);
             }
             "motion_event" => {
                 // seconds of motion in this window — a restlessness signal aligned to
@@ -2461,6 +2502,9 @@ pub fn build_summary(
     for (start_ds, hypnogram) in ring_hypnograms(&ring_sleeps, &nights, unix_s_at) {
         hyps.entry(start_ds).or_insert(hypnogram);
     }
+    if estimate_sleep {
+        community_sleep::estimate(db, &events, &clock, &demo, &mut nights, &mut hyps);
+    }
 
     nights.sort_by(|a, b| {
         unix_s_at(a.start_ds, a.captured_unix)
@@ -2503,18 +2547,15 @@ pub fn build_summary(
             .and_then(|h| h["stages"].as_array())
             .map(|s| s.iter().filter_map(|x| x.as_i64()).collect())
             .unwrap_or_default();
-        // Oura's own hypnograms (NSSA on the phone, or the ring's sleep_phase_data) are
-        // shown verbatim: the official app neither smooths them again nor invents deep
-        // sleep. Only our signal-derived estimate gets the ≈2.5 min majority filter and
-        // the N3 recovery, for the displayed hypnogram AND the derived metrics alike.
+        // The community model already smooths its output.
         let staging_source = hyp.and_then(|h| h["source"].as_str());
-        let oura_stages = is_oura_staging(staging_source);
-        let mut full_stages = if oura_stages {
+        let final_stages = is_oura_staging(staging_source) || staging_source == Some("xgb");
+        let mut full_stages = if final_stages {
             raw_stages.clone()
         } else {
             smooth_stages(&raw_stages, 5)
         };
-        if !oura_stages
+        if !final_stages
             && !full_stages.is_empty()
             && !full_stages.contains(&1)
             && hyp.and_then(|h| h["deep_pct"].as_f64()).unwrap_or(0.0) == 0.0
@@ -2616,7 +2657,7 @@ pub fn build_summary(
         let wake_ymd = Some(ymd_label(end_unix, tz));
         // The official app's main hypnogram: the 30 s stages folded into 5-minute
         // blocks (Android `SleepPhaseConverter.aggregate30SecTo5Min`).
-        let stages_5min = (oura_stages && !full_stages.is_empty())
+        let stages_5min = (final_stages && !full_stages.is_empty())
             .then(|| aggregate_30s_to_5min(&full_stages));
         // Wall-clock start (unix s) of stages_full[0] when the stager reports it: NSSA
         // epochs sit on the 30 s grid floor30(bedtime start), not on start_ds.
@@ -2647,6 +2688,7 @@ pub fn build_summary(
             "rhr": night_rhr,
             "skin_temp": nightly_skin_temp(&nt.temp).map(|x| (x * 10.0).round() / 10.0),
             "spo2_mean": mean(&nt.spo2).map(|x| x.round()),
+            "spo2_packets": nt.spo2_packets,
             "deep_pct": deep_pct_val,
             "light_pct": light_pct_val,
             "rem_pct": rem_pct_val,
@@ -2703,6 +2745,9 @@ pub fn build_summary(
         });
         night_json["stages_5min"] = json!(stages_5min);
         night_json["stages_t0_unix"] = json!(stages_t0_unix);
+        if let Some(issue) = nt.staging_issue {
+            night_json["staging_issue"] = json!(issue);
+        }
         nights_json.push(night_json);
         if is_main_sleep {
             if let Some(lowest) = raw_lowest_hr {
@@ -3124,6 +3169,7 @@ pub fn build_summary(
         "device": device,
         "profile": demo.to_json(),
         "nights": nights_json,
+        "readiness": readiness::score_days(&nights_json, &activity_daily),
         "sleep_debt": sleep_debt,
         // Model-free Symptom Radar: the same four biomarkers the torch illness model
         // eats, judged against the wearer's own baseline. Same JSON shape as
@@ -3636,6 +3682,69 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn oxygen_packets_keep_the_ring_time_and_exclude_ratio_estimates() {
+        use oura_protocol::events::{decode_event_body, event_name};
+
+        let dir = std::env::temp_dir().join(format!("oura-oxygen-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("packets.db");
+        drop(Store::open(&db).unwrap());
+        let base = 1_785_000_000_u32;
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let insert = |tag: u8, ds: u32, body: &[u8]| {
+                let packet = decode_event_body(tag, body).unwrap();
+                let captured = base + ds / 10 + 60;
+                conn.execute(
+                    "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+                     VALUES ('TEST', ?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![tag, event_name(tag), ds, body, packet.to_string(), captured],
+                )
+                .unwrap();
+            };
+            insert(0x42, 1000, &base.to_le_bytes());
+            for start in [10_000_u32, 874_000, 1_738_000] {
+                let end = start + 288_000;
+                let mut bed = start.to_le_bytes().to_vec();
+                bed.extend_from_slice(&end.to_le_bytes());
+                insert(0x76, end, &bed);
+            }
+            insert(0x6f, 9_900, &[0, 81]);
+            insert(0x8b, 15_000, &[0, 0x20, 0, 1]);
+            insert(0x6f, 20_105, &[0, 95, 0, 97, 0xff]);
+            insert(0x6f, 20_145, &[0, 99]);
+            insert(0x8b, 21_000, &[0, 0x30, 0, 1]);
+            insert(0x8b, 880_000, &[0, 0x20, 0, 1]);
+            insert(0x6f, 890_000, &[0, 0, 101, 69]);
+            insert(0x6f, 1_740_000, &[0, 0, 255]);
+        }
+        let summary = build_summary(&db, 0.0, &NoModelRunner).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let nights = summary["nights"].as_array().unwrap();
+        assert_eq!(nights.len(), 3);
+        let t = f64::from(base);
+        assert_eq!(
+            nights[2]["spo2_packets"],
+            json!([
+                {"ring_ds": 20105, "captured_unix": base + 2070, "unix": t + 1910.5, "percent": 96.0},
+                {"ring_ds": 20145, "captured_unix": base + 2074, "unix": t + 1914.5, "percent": 99.0},
+            ])
+        );
+        assert_eq!(nights[2]["spo2_mean"], 97.0);
+        assert_eq!(nights[1]["spo2_mean"], spo2_pct(0.5).round());
+        assert_eq!(nights[1]["spo2_packets"], json!([]));
+        assert!(nights[0]["spo2_mean"].is_null());
+        assert_eq!(nights[0]["spo2_packets"], json!([]));
+        assert!(summary["readiness"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oxygen_accepts_only_direct_percent_bytes_in_the_supported_range() {
+        let packet = json!({"spo2_percent": [0, 69, 70, 97.5, 100, 101, null, "96", 255]});
+        assert_eq!(direct_spo2(&packet).collect::<Vec<_>>(), vec![70.0, 100.0]);
     }
 
     #[test]

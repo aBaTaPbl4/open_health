@@ -228,9 +228,12 @@ enum DB {
     /// Drop the writable synced DB. The bundled seed remains intact; the next sync
     /// starts from an empty local store and drains the ring from cursor 0.
     static func resetWritableStore() throws {
-        let p = url
-        for suffix in ["", "-wal", "-shm"] {
-            let file = URL(fileURLWithPath: p.path + suffix)
+        try resetWritableStore(at: url)
+    }
+
+    static func resetWritableStore(at database: URL) throws {
+        for suffix in ["", "-wal", "-shm", ".xgb.json", ".xgb.tmp"] {
+            let file = URL(fileURLWithPath: database.path + suffix)
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         }
     }

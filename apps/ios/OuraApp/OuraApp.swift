@@ -31,10 +31,19 @@ struct TodayCard: View {
                         }
                         Text("\(n.start ?? "–") → \(n.end ?? "–")")
                             .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
-                        if n.hasHypnogram { Hypnogram(stages: n.hypnogram!, height: 28) }
-                        else if let e = n.efficiency {
+                        if let stages = n.hypnogram, n.hasHypnogram {
+                            Hypnogram(stages: stages, height: 28)
+                            Text(n.stageLabel).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                        } else if let e = n.efficiency {
                             Text("efficiency \(Int(e))%").font(Obs.mono(12))
                                 .foregroundStyle(e >= 85 ? Obs.good : (e < 75 ? Obs.bad : Obs.ink2))
+                        }
+                        if let estimate = s.readiness?.first(where: { $0.date == day }) {
+                            HStack {
+                                Text(estimate.provisional ? "Readiness · preliminary" : "Readiness estimate")
+                                Spacer()
+                                Text("\(estimate.score)/100").foregroundStyle(Obs.ink)
+                            }.font(Obs.mono(12)).foregroundStyle(Obs.ink2)
                         }
                     }
                     .contentShape(Rectangle())

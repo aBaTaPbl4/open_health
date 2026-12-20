@@ -1,9 +1,134 @@
 import HealthKit
+import SQLite3
 import XCTest
 @testable import OuraApp
 
 /// Constructs samples only: no HealthKit permissions, queries, saves or deletes.
 final class HealthExportTests: XCTestCase {
+    func testPhoneSummaryProducesSleepAndOxygenSamplesWithoutTorch() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("night.db")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE events(id INTEGER PRIMARY KEY, serial TEXT DEFAULT 'TEST', name TEXT DEFAULT 'test',
+          body BLOB DEFAULT X'01', captured_unix INTEGER DEFAULT 1709359200,
+          tag INTEGER, ring_timestamp INTEGER, decoded_json TEXT);
+        INSERT INTO events(tag, ring_timestamp, decoded_json) VALUES
+          (0x42, 0, '{"unix_time":1709330400}'),
+          (0x6f, 900, '{"spo2_percent":[95,97]}'),
+          (0x76, 288000, '{"bedtime_start_ds":0,"bedtime_end_ds":288000}');
+        WITH RECURSIVE ticks(t) AS (SELECT 0 UNION ALL SELECT t+60 FROM ticks WHERE t<288000)
+        INSERT INTO events(tag, ring_timestamp, decoded_json)
+          SELECT 0x60,t,'{"ibi_ms":[990,1010,990,1010,990,1010],"amplitude":[120,120,120,120,120,120]}' FROM ticks WHERE t>0
+          UNION ALL SELECT 0x72,t,'{"acm_mad":[0.1,0.02,0.1,0.01,0.02,0.01]}' FROM ticks WHERE t%300=0 AND t<288000
+          UNION ALL SELECT 0x75,t,'{"temps_c":[34.1]}' FROM ticks WHERE t%300=0 AND t<288000;
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let json = summaryJson(dbPath: file.path, tzOffset: 0)
+        let summary = try JSONDecoder().decode(Summary.self, from: Data(json.utf8))
+        XCTAssertNil(summary.error)
+        let night = try XCTUnwrap(summary.nights.first)
+        XCTAssertEqual(night.staging_source, "xgb")
+        XCTAssertEqual(night.analysisStages.count, 960)
+        XCTAssertTrue(night.stagingComplete)
+        XCTAssertEqual(night.spo2_packets?.first?.percent, 96)
+        XCTAssertNotNil(summary.readiness?.first)
+        let oxygen = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .oxygenSaturation))
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        let samples = HealthExport.buildSamples(summary, types: [sleep, oxygen])
+        let stages = samples.compactMap { $0 as? HKCategorySample }.dropFirst()
+        XCTAssertEqual(stages.reduce(0.0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }, 28_800)
+        XCTAssertEqual(samples.compactMap { $0 as? HKQuantitySample }.count, 1)
+
+        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM events WHERE tag = 0x60", nil, nil, nil), SQLITE_OK)
+        let incomplete = summaryJson(dbPath: file.path, tzOffset: 0)
+        let missing = try JSONDecoder().decode(Summary.self, from: Data(incomplete.utf8))
+        let row = try XCTUnwrap(missing.nights.first)
+        XCTAssertFalse(row.hasHypnogram)
+        XCTAssertTrue(row.stageMessage.contains("Heartbeat intervals"))
+        XCTAssertEqual(HealthExport.buildSamples(missing, types: [sleep]).count, 1)
+    }
+
+    func testEstimatedStagesExtendBedTimeAndCorrectIntervalsOnce() throws {
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_005, end_unix: 1_800_000_115)
+        let first = Summary(nights: [night])
+        let previous = HealthExport.exportFingerprint(first, types: [sleep])
+        let bed = HealthExport.buildSamples(first, types: [sleep])
+        XCTAssertEqual(bed.count, 1)
+
+        night.stages_full = [1, 2, 3, 4]
+        night.staging_source = "xgb"
+        night.stages_t0_unix = 1_800_000_000
+        night.staging_complete = true
+        XCTAssertEqual(night.analysisStages, [1, 2, 3, 4])
+        let summary = Summary(nights: [night])
+        let delta = HealthExport.backgroundChanges(summary, previous: previous, types: [sleep])
+        let stages = HealthExport.buildSamples(delta, types: [sleep]).compactMap { $0 as? HKCategorySample }
+        let values: [HKCategoryValueSleepAnalysis] = [.inBed, .asleepDeep, .asleepCore, .asleepREM, .awake]
+        XCTAssertEqual(stages.map(\.value), values.map(\.rawValue))
+        XCTAssertEqual(stages.dropFirst().map { $0.startDate.timeIntervalSince1970 - 1_800_000_000 }, [5, 30, 60, 90])
+        XCTAssertEqual(stages.dropFirst().map { $0.endDate.timeIntervalSince1970 - 1_800_000_000 }, [30, 60, 90, 115])
+        XCTAssertEqual(HealthExport.samplesToSave(stages, existing: bed).count, 4)
+        XCTAssertTrue(HealthExport.buildSamples(summary, types: []).isEmpty)
+
+        night.stages_full = [2, 1, 3, 4]
+        let corrected = Summary(nights: [night])
+        XCTAssertNotEqual(HealthExport.fingerprint(summary), HealthExport.fingerprint(corrected))
+        let staged = HealthExport.exportFingerprint(summary, types: [sleep])
+        let locked = HealthExport.backgroundChanges(corrected, previous: staged, types: [sleep])
+        XCTAssertEqual(HealthExport.buildSamples(locked, types: [sleep]).count, 1)
+        let wanted = HealthExport.buildSamples(corrected, types: [sleep])
+        let updates = HealthExport.samplesToSave(wanted, existing: stages)
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertTrue(updates.allSatisfy { $0.metadata?[HKMetadataKeySyncVersion] as? Int == 2 })
+        XCTAssertTrue(HealthExport.samplesToSave(wanted, existing: stages + updates).isEmpty)
+    }
+
+    func testOnlyDirectOxygenPacketsCreatePercentSamplesWithPermission() throws {
+        let oxygen = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .oxygenSaturation))
+        XCTAssertTrue(HealthExport.shareTypes.contains(oxygen))
+        var night = NightRow(start_ds: 100, spo2_mean: 98)
+        let first = Summary(nights: [night])
+        XCTAssertTrue(HealthExport.buildSamples(first, types: [oxygen]).isEmpty)
+        let previous = HealthExport.exportFingerprint(first, types: [oxygen])
+        func packet(_ unix: Double, _ percent: Double) -> OxygenPacket {
+            OxygenPacket(ring_ds: 120, captured_unix: 1_800_000_500, unix: unix, percent: percent)
+        }
+        night.spo2_packets = [packet(1_800_000_000, 97), packet(0, 98), packet(.infinity, 99),
+                             packet(1, 101), packet(2, 69)]
+        let summary = Summary(nights: [night])
+        let delta = HealthExport.backgroundChanges(summary, previous: previous, types: [oxygen])
+        let samples = HealthExport.buildSamples(delta, types: [oxygen])
+        XCTAssertEqual(samples.count, 1)
+        let sample = try XCTUnwrap(samples.first as? HKQuantitySample)
+        XCTAssertEqual(sample.quantityType, oxygen)
+        XCTAssertEqual(sample.quantity.doubleValue(for: .percent()), 0.97, accuracy: 0.0001)
+        XCTAssertEqual(sample.startDate.timeIntervalSince1970, 1_800_000_000)
+        XCTAssertEqual(sample.metadata?[HKMetadataKeySyncIdentifier] as? String, "openoura.spo2.120.1800000500")
+        night.spo2_packets = [packet(1_800_000_001, 97)]
+        let adjusted = HealthExport.buildSamples(Summary(nights: [night]), types: [oxygen])
+        XCTAssertTrue(HealthExport.samplesToSave(adjusted, existing: samples).isEmpty)
+        XCTAssertTrue(HealthExport.samplesToSave(samples, existing: samples).isEmpty)
+        XCTAssertTrue(HealthExport.buildSamples(summary, types: []).isEmpty)
+    }
+
+    func testReadinessContributorsDecodeFromTheSummary() throws {
+        let json = """
+        {"readiness":[{"date":"2026-10-10","score":83,"provisional":true,"nights_of_history":4,
+        "contributors":[{"key":"resting_hr","score":80,"weight":10}]}]}
+        """
+        let summary = try JSONDecoder().decode(Summary.self, from: Data(json.utf8))
+        let readiness = try XCTUnwrap(summary.readiness?.first)
+        XCTAssertEqual(readiness.score, 83)
+        XCTAssertTrue(readiness.provisional)
+        XCTAssertEqual(readiness.contributors.first?.label, "Resting heart rate")
+    }
+
     func testRingRmssdIsNeverExportedAsSdnn() {
         var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
         night.hrv_ms = 72
@@ -125,6 +250,11 @@ final class HealthExportTests: XCTestCase {
         XCTAssertTrue(stale(Summary()).isEmpty)
         night.stages = [1, 0]
         XCTAssertTrue(stale(Summary(nights: [night])).isEmpty)
+        let partial = Summary(nights: [night])
+        let protected = HealthExport.protectExistingStages(partial, existing: saved)
+        XCTAssertEqual(HealthExport.buildSamples(protected, types: [type]).count, 1)
+        let first = HealthExport.protectExistingStages(partial, existing: [])
+        XCTAssertEqual(HealthExport.buildSamples(first, types: [type]).count, 2)
         night.stages = [1, 1]
         var full = Summary(nights: [night])
         XCTAssertEqual(stale(full).count, 2)

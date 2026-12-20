@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import HealthKit
 import Darwin
 
@@ -40,6 +41,7 @@ final class HealthExport: ObservableObject {
     static var shareTypes: Set<HKSampleType> {
         var types: Set<HKSampleType> = [HKObjectType.workoutType()]
         if let t = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(t) }
+        if let t = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) { types.insert(t) }
         if let t = HKObjectType.quantityType(forIdentifier: .heartRate) { types.insert(t) }
         if let t = ringHRVType { types.insert(t) }
         if let t = HKObjectType.quantityType(forIdentifier: .restingHeartRate) { types.insert(t) }
@@ -199,9 +201,7 @@ final class HealthExport: ObservableObject {
         }
 
         let types = Self.reconciliationTypes(canShare: canShare)
-        let samples = Self.buildSamples(summary, types: types)
         let workouts = plannedWorkouts(summary.workouts)
-        dlog("health", "export \(samples.count) samples, \(workouts.count) workouts")
         let collect = DispatchGroup()
         let collectionLock = NSLock()
         var ours: [HKObject] = []
@@ -221,6 +221,8 @@ final class HealthExport: ObservableObject {
             DispatchQueue.main.async { self.status = queryError.localizedDescription }
             return
         }
+        let protected = Self.protectExistingStages(summary, existing: ours)
+        let samples = Self.buildSamples(protected, types: types)
         let wantedIDs = Set(samples.compactMap(Self.syncID) + workouts.map(\.syncID))
         let stale = Self.staleSamples(ours, wantedIDs: wantedIDs, summary: summary)
         if wantedIDs.isEmpty, stale.isEmpty {
@@ -283,6 +285,23 @@ final class HealthExport: ObservableObject {
         return failure
     }
 
+    static func protectExistingStages(_ summary: Summary, existing: [HKObject]) -> Summary {
+        let staged = Set(existing.compactMap { sample -> Int64? in
+            guard let id = syncID(sample), id.hasPrefix(syncPrefix + "sleep.") else { return nil }
+            let parts = id.split(separator: ".")
+            return parts.count == 5 ? Int64(parts[2]) : nil
+        })
+        var result = summary
+        for i in result.nights.indices {
+            let night = result.nights[i]
+            if !night.stagingComplete, staged.contains(night.start_ds ?? 0) {
+                result.nights[i].stages = nil
+                result.nights[i].stages_full = nil
+            }
+        }
+        return result
+    }
+
     static func staleSamples(_ existing: [HKObject], wantedIDs: Set<String>, summary: Summary) -> [HKObject] {
         guard summary.error == nil, summary.modelErrors.isEmpty else { return [] }
         let nights = Dictionary(grouping: summary.nights, by: \.start_ds)
@@ -312,6 +331,18 @@ final class HealthExport: ObservableObject {
         for sample in samples {
             guard let id = syncID(sample) else { continue }
             if let old = pending[id] ?? saved[id] {
+                if let stage = sample as? HKCategorySample, let prior = old as? HKCategorySample,
+                   stage.categoryType.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue,
+                   prior.categoryType == stage.categoryType {
+                    // Reuse the identifier when a later analysis corrects the same interval.
+                    guard stage.value != prior.value || stage.startDate != prior.startDate || stage.endDate != prior.endDate,
+                          stage.startDate < prior.endDate, prior.startDate < stage.endDate else { continue }
+                    var metadata = stage.metadata ?? [:]
+                    metadata[HKMetadataKeySyncVersion] = (prior.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1) + 1
+                    pending[id] = HKCategorySample(type: stage.categoryType, value: stage.value,
+                                                   start: stage.startDate, end: stage.endDate, metadata: metadata)
+                    continue
+                }
                 guard let newValue = sample as? HKQuantitySample, let oldValue = old as? HKQuantitySample,
                       newValue.quantityType == oldValue.quantityType,
                       let version = sample.metadata?[HKMetadataKeySyncVersion] as? Int,
@@ -335,8 +366,15 @@ final class HealthExport: ObservableObject {
     }
 
     private static func nightFingerprint(_ night: NightRow) -> String {
-        let stages = night.hypnogram ?? []
-        return "n\(night.start_ds ?? 0):\(stages.count):\(stages.reduce(0, +)):\(night.hrv_ms ?? 0):\(night.rhr ?? 0)"
+        var digest = SHA256()
+        let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0)"
+        digest.update(data: Data(bounds.utf8))
+        digest.update(data: Data((night.hypnogram ?? []).map { UInt8(clamping: $0) }))
+        for packet in night.spo2_packets ?? [] {
+            digest.update(data: Data("|\(packet.ring_ds):\(packet.captured_unix):\(packet.percent)".utf8))
+        }
+        let key = Data(digest.finalize()).base64EncodedString()
+        return "n\(night.start_ds ?? 0):\(night.hypnogram?.count ?? 0):\(key):\(night.hrv_ms ?? 0):\(night.rhr ?? 0)"
     }
 
     private static func dailyFingerprint(_ day: String, _ stat: DailyStat) -> String {
@@ -364,9 +402,24 @@ final class HealthExport: ObservableObject {
     }
 
     static func backgroundChanges(_ summary: Summary, previous: String?, types: Set<HKSampleType>) -> Summary {
-        guard let previous, previous.hasPrefix(permissions(types)) else { return summary }
-        let saved = Set(previous.split(separator: "|").map(String.init))
+        guard let previous else { return summary }
+        let entries = previous.split(separator: "|")
+        let saved = previous.hasPrefix(permissions(types)) ? Set(entries.map(String.init)) : []
+        let staged = Set(entries.compactMap { entry -> Int64? in
+            guard entry.first == "n" else { return nil }
+            let parts = entry.dropFirst().split(separator: ":", maxSplits: 2)
+            guard parts.count == 3, let count = Int(parts[1]), count > 1 else { return nil }
+            return Int64(parts[0])
+        })
+        let hadSleepAccess = entries.first?.contains(HKCategoryTypeIdentifier.sleepAnalysis.rawValue) == true
         var changes = Summary(nights: summary.nights.filter { !saved.contains(nightFingerprint($0)) })
+        // A locked phone cannot compare earlier intervals. Reconcile them after unlock.
+        if hadSleepAccess {
+            for i in changes.nights.indices where staged.contains(changes.nights[i].start_ds ?? 0) {
+                changes.nights[i].stages = nil
+                changes.nights[i].stages_full = nil
+            }
+        }
         changes.activity_daily = summary.activity_daily.filter { !saved.contains(dailyFingerprint($0.key, $0.value)) }
         return changes
     }
@@ -374,6 +427,18 @@ final class HealthExport: ObservableObject {
     static func buildSamples(_ s: Summary, types: Set<HKSampleType>) -> [HKObject] {
         var out: [HKObject] = []
         for night in s.nights { out.append(contentsOf: sleepSamples(night, canShare: types.contains)) }
+        if let type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation), types.contains(type) {
+            for night in s.nights {
+                for packet in night.spo2_packets ?? [] {
+                    guard packet.unix.isFinite, packet.unix > 0, (70...100).contains(packet.percent) else { continue }
+                    let date = Date(timeIntervalSince1970: packet.unix)
+                    let value = HKQuantity(unit: .percent(), doubleValue: packet.percent / 100)
+                    // Clock corrections can change the date of the same packet.
+                    let metadata = meta("spo2.\(packet.ring_ds).\(packet.captured_unix)")
+                    out.append(HKQuantitySample(type: type, quantity: value, start: date, end: date, metadata: metadata))
+                }
+            }
+        }
         for night in s.nights { out.append(contentsOf: heartSamples(night, canShare: types.contains)) }
         out.append(contentsOf: dailySamples(s.activity_daily, canShare: types.contains))
         return out
@@ -446,7 +511,8 @@ final class HealthExport: ObservableObject {
         out.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
                                     start: start, end: end, metadata: Self.meta("sleep.inbed.\(key)")))
         guard let stages = night.hypnogram, stages.count > 1 else { return out }
-        let epoch = end.timeIntervalSince(start) / Double(stages.count)
+        let origin = night.stages_t0_unix.map { Date(timeIntervalSince1970: $0) } ?? start
+        let epoch = night.stages_t0_unix == nil ? end.timeIntervalSince(start) / Double(stages.count) : 30
         var i = 0
         while i < stages.count {
             let code = stages[i]
@@ -460,10 +526,12 @@ final class HealthExport: ObservableObject {
             case 3: value = .asleepREM
             default: value = .awake
             }
-            let a = start.addingTimeInterval(Double(i) * epoch)
-            let b = start.addingTimeInterval(Double(j) * epoch)
-            out.append(HKCategorySample(type: type, value: value.rawValue, start: a, end: max(b, a.addingTimeInterval(1)),
-                                        metadata: Self.meta("sleep.\(key).\(i).\(j)")))
+            let a = max(start, origin.addingTimeInterval(Double(i) * epoch))
+            let b = min(end, origin.addingTimeInterval(Double(j) * epoch))
+            if a < b {
+                out.append(HKCategorySample(type: type, value: value.rawValue, start: a, end: b,
+                                            metadata: Self.meta("sleep.\(key).\(i).\(j)")))
+            }
             i = j
         }
         return out
@@ -562,6 +630,9 @@ final class HealthExport: ObservableObject {
     }
 
     private static func nightInterval(_ n: NightRow) -> (Date, Date)? {
+        if let start = n.start_unix, let end = n.end_unix, end > start {
+            return (Date(timeIntervalSince1970: Double(start)), Date(timeIntervalSince1970: Double(end)))
+        }
         guard let ymd = n.ymd, let startHM = n.start, let endHM = n.end else { return nil }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")

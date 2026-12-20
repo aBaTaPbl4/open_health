@@ -1,16 +1,62 @@
+import BackgroundTasks
 import Security
 import XCTest
 @testable import OuraApp
 
 final class BackgroundRingSyncTests: XCTestCase {
     @MainActor
-    func testAppRegistersOneRefreshIdentifierAndKeepsBluetooth() {
+    func testAppPermitsRefreshAndOvernightTasksAndKeepsBluetooth() {
         let bundle = Bundle.main
         XCTAssertEqual(bundle.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
-                       [BackgroundRingSync.identifier])
+                       [BackgroundRingSync.identifier, BackgroundRingSync.overnightIdentifier])
         let modes = bundle.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
         XCTAssertTrue(modes.contains("fetch"))
+        XCTAssertTrue(modes.contains("processing"))
         XCTAssertTrue(modes.contains("bluetooth-central"))
+    }
+
+    @MainActor
+    func testOvernightRequestUsesLocalNightAndExternalPower() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kathmandu"))
+        for (hour, minute, night) in [(21, 59, false), (22, 0, true), (0, 0, true), (5, 59, true), (6, 0, false)] {
+            let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20,
+                                                                      hour: hour, minute: minute)))
+            let request = try XCTUnwrap(BackgroundRingSync.overnightRequest(now: now, lastAttempt: nil, calendar: calendar))
+            let evening = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 22)))
+            XCTAssertEqual(BackgroundRingSync.isOvernight(now, calendar: calendar), night)
+            XCTAssertEqual(request.identifier, BackgroundRingSync.overnightIdentifier)
+            XCTAssertEqual(request.earliestBeginDate, night ? now : evening)
+            XCTAssertTrue(request.requiresExternalPower)
+            XCTAssertFalse(request.requiresNetworkConnectivity)
+        }
+    }
+
+    @MainActor
+    func testOvernightRequestKeepsItsIntervalAcrossMidnightAndDefersDaytimeWork() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Berlin"))
+        let last = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 23, minute: 40)))
+        for minutes in [0, 10, 45, 70] {
+            let now = last.addingTimeInterval(Double(minutes * 60))
+            let request = try XCTUnwrap(BackgroundRingSync.overnightRequest(now: now, lastAttempt: last, calendar: calendar))
+            XCTAssertEqual(request.earliestBeginDate, max(now, last.addingTimeInterval(45 * 60)))
+        }
+        let early = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 5, minute: 15)))
+        let deferred = try XCTUnwrap(BackgroundRingSync.overnightRequest(now: early, lastAttempt: early, calendar: calendar))
+        XCTAssertEqual(deferred.earliestBeginDate, calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 22)))
+    }
+
+    func testResetRemovesOnlyTheDatabaseAndItsOwnCache() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        for name in ["oura.db", "oura.db-wal", "oura.db-shm", "oura.db.xgb.json", "oura.db.xgb.tmp", "other.db.xgb.json"] {
+            try Data([1]).write(to: directory.appendingPathComponent(name))
+        }
+        try DB.resetWritableStore(at: directory.appendingPathComponent("oura.db"))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: directory.path), ["other.db.xgb.json"])
     }
 
     @MainActor

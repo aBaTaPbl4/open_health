@@ -138,6 +138,22 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ## Known gaps
 
+### Sleep and readiness in this iPhone fork
+
+```mermaid
+flowchart LR
+    A[iOS summary] --> B{Complete ring stages?}
+    B -->|Yes| C[Ring stages]
+    B -->|No| D[Check timed sleep signals]
+    D -->|Enough data| E[Local stage estimate]
+    D -->|Missing data| F[Keep available stages and explain gaps]
+```
+
+The iOS build uses `build_summary_with_sleep` through `summary_json`. The web and Android apps keep their existing sleep paths.
+The shared summary includes direct oxygen packets and daily readiness estimates.
+Only the iPhone app in this fork displays readiness and exports direct oxygen readings to Apple Health.
+See the [iPhone fork review](iphone-fork-review.md) for limits and attribution.
+
 ### Background sync on iOS
 
 ```mermaid
@@ -153,6 +169,11 @@ To export data, enable **Write ring data to Apple Health** and grant access to t
 The iOS app requests background refresh at 00:00, 06:00, 12:00 and 18:00 local time.
 iOS can delay or skip a request. Each request uses the next local time, even after a delay.
 The app also checks the ring when you open it. Manual sync remains available.
+
+**Extra sync while charging overnight** starts disabled. It requires background sync and external power.
+The app requests extra attempts between 22:00 and 06:00 local time. It requests at least 45 minutes between extra attempts.
+When a saved connection fails, the app can search again for the same paired ring.
+The app can send new sleep stages in the background. It reconciles earlier intervals when you open the app.
 
 To enable background sync by default in a personal build, set `OPEN_OURA_BACKGROUND_SYNC` to `YES` in Xcode.
 The app keeps the user's choice if they change this setting in their profile.

@@ -75,6 +75,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private let background: Bool
     private let excludedPeripheralIDs: Set<UUID>
     private var scanStartedAt: Date?
+    private var backgroundScanStarted = false
 
 
     private var notifyContinuation: AsyncStream<Data>.Continuation?
@@ -177,6 +178,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private func startScan() {
         guard peripheral == nil else { return }
         if background {
+            guard !backgroundScanStarted else { return }
             guard let id = preferredPeripheralID else {
                 finishConnect(.failure(BLEError.notFound))
                 return
@@ -184,7 +186,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             if let known = central.retrievePeripherals(withIdentifiers: [id]).first {
                 connectToRing(known)
             } else {
-                central.scanForPeripherals(withServices: [RingUUID.service], options: nil)
+                scanForPairedRing()
             }
             return
         }
@@ -202,6 +204,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    }
+
+    private func scanForPairedRing() {
+        backgroundScanStarted = true
+        stage = "scanning for the paired ring"
+        central.scanForPeripherals(withServices: [RingUUID.service], options: nil)
     }
 
     /// Finish the inbound frame stream so a Rust drain blocked on `recv` returns at once
@@ -360,6 +368,13 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                         error: Error?) {
         guard !closed, self.peripheral === peripheral else { return }
         dlog("ble", "GATT connect FAILED: \(error.map { String(describing: $0) } ?? "no error info")")
+        // A saved peripheral can fail before service discovery. Keep the original timeout and match only its ID.
+        if background, !backgroundScanStarted, connectCont != nil {
+            peripheral.delegate = nil
+            self.peripheral = nil
+            scanForPairedRing()
+            return
+        }
         finishConnect(.failure(error ?? BLEError.notFound))
     }
 

@@ -731,14 +731,20 @@ struct Polysomnograph: View {
 
     private var lanes: [Lane] {
         var out: [Lane] = []
-        // The official app's main chart: 5-minute blocks laid from the first NSSA epoch.
-        if let st5 = night.stages_5min, !st5.isEmpty, let s0 = night.start_unix, let e0 = night.end_unix, e0 > s0 {
-            let t0 = night.stages_t0_unix ?? Double(s0)
-            let span = Double(e0 - s0)
-            let a = (t0 - Double(s0)) / span, b = (t0 + Double(st5.count) * 300 - Double(s0)) / span
-            out.append(Lane(label: "Hypnogram · 5 min (Oura app)", unit: "", signal: nil, stages: st5, stageSpan: [a, b]))
+        func stageSpan(_ count: Int, _ seconds: Double) -> [Double]? {
+            guard let start = night.start_unix, let end = night.end_unix, end > start else { return nil }
+            let offset = (night.stages_t0_unix ?? Double(start)) - Double(start)
+            let span = Double(end - start)
+            return [offset / span, (offset + Double(count) * seconds) / span]
         }
-        if let st = night.hypnogram, st.count > 1 { out.append(Lane(label: "Hypnogram", unit: "", signal: nil, stages: night.analysisStages)) }
+        if let blocks = night.stages_5min, !blocks.isEmpty {
+            out.append(Lane(label: "Hypnogram · 5 min", unit: "", signal: nil, stages: blocks,
+                            stageSpan: stageSpan(blocks.count, 300)))
+        }
+        if let st = night.hypnogram, st.count > 1 {
+            let span = night.stages_t0_unix == nil ? nil : stageSpan(st.count, 30)
+            out.append(Lane(label: "Hypnogram", unit: "", signal: nil, stages: night.analysisStages, stageSpan: span))
+        }
         func sig(_ label: String, _ unit: String, _ v: [Double]?, _ color: Color,
                  _ dp: Int = 0, span: [Double]? = nil, times: [Double]? = nil,
                  rawTimed: [[Double]]? = nil) {
@@ -1574,7 +1580,7 @@ struct SleepReport: View {
 
     var body: some View {
         if let n = s.night(forDay: day) {
-            let metrics = (n.hypnogram.flatMap { st in Sleep.metrics(Sleep.isOuraStaging(n.staging_source) ? st : Sleep.smooth(st, 5), inBedS: n.durationS) })
+            let metrics = n.hypnogram.flatMap { _ in Sleep.metrics(n.analysisStages, inBedS: n.durationS) }
             let asleepH = metrics.map { $0.asleepMin / 60 }
 
             // summary strip
@@ -1604,12 +1610,32 @@ struct SleepReport: View {
                 SleepScoreCard(score: score, breathRate: n.breath_rate)
             }
 
+            if let estimate = s.readiness?.first(where: { $0.date == day }) {
+                Rule("Readiness estimate")
+                DisclosureGroup {
+                    ForEach(estimate.contributors, id: \.key) { part in
+                        LabeledContent(part.label, value: "\(part.score)/100")
+                            .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                    }
+                } label: {
+                    Text("\(estimate.score)/100 · \(estimate.provisional ? "Preliminary" : "Daily estimate")")
+                        .font(Obs.mono(14)).foregroundStyle(Obs.ink)
+                }
+                Text("Nights in your history: \(estimate.nights_of_history). This estimate stays in the app.")
+                    .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+            }
+
+            if !n.hasHypnogram || !n.stagingComplete {
+                Text(n.stageMessage)
+                    .font(Obs.mono(12)).foregroundStyle(Obs.ink2).fixedSize(horizontal: false, vertical: true)
+            }
             if n.hasHypnogram {
-                if !n.stagingComplete && n.hasHypnogram {
-                    Text("Incomplete sleep analysis. Gaps mean no data, not awake time; sleep metrics are withheld.")
+                if !n.stagingComplete {
+                    Text("Gaps show missing data. Some sleep metrics need a complete record.")
                         .font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                 }
                 Rule("Sleep stages & signals")
+                Text(n.stageLabel).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                 stageLegend
                 Polysomnograph(night: n)
 
@@ -1632,14 +1658,9 @@ struct SleepReport: View {
 
                 Rule("Sleep summary")
                 if n.stagingComplete { interpretation(n, metrics) }
-            } else {
-                // model-free build: signals only, no hypnogram
-                if hasAnySeries(n) {
-                    Rule("overnight signals")
-                    Polysomnograph(night: n)
-                }
-                Text("Sleep analysis is not available for this night yet.")
-                    .font(Obs.mono(12)).foregroundStyle(Obs.ink2).fixedSize(horizontal: false, vertical: true)
+            } else if hasAnySeries(n) {
+                Rule("overnight signals")
+                Polysomnograph(night: n)
             }
         } else {
             Text("No sleep recorded for this night.").font(Obs.mono(13)).foregroundStyle(Obs.ink2)

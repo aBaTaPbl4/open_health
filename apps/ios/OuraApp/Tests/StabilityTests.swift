@@ -143,6 +143,21 @@ final class StabilityTests: XCTestCase {
     }
 
     #if TORCH
+    func testMotionDecoderHandlesSyntheticPacketPairs() throws {
+        let path = try XCTUnwrap(Bundle.main.path(forResource: "steps_motion_decoder_2_0_0", ofType: "ptl"))
+        var timestamps: [Int64] = [1_800_000_000_000, 1_800_000_030_000, 1_800_000_060_000]
+        let packets = timestamps.count
+        let capacity = packets * 3
+        var input = (0..<(packets * 27)).map { Float(1 + $0 % 16) }
+        var times = [Int64](repeating: 0, count: capacity)
+        var features = [Float](repeating: .nan, count: capacity * 11)
+        let count = oura_stepmotion(path, &timestamps, &input, Int32(packets), &times, &features, Int32(capacity))
+        XCTAssertEqual(Int(count), capacity)
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(times).count, capacity)
+        XCTAssertTrue(features.allSatisfy(\.isFinite))
+    }
+
     func testAutomaticSleepOnlyFillsLatestMissingNight() {
         let latest = NightRow(ymd: "2026-09-09", start_ds: 200, end_ds: 300, start: "23:00", end: "07:00")
         let older = NightRow(ymd: "2026-09-08", start_ds: 100, end_ds: 190, start: "23:00", end: "07:00")

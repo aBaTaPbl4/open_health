@@ -22,23 +22,17 @@ pub fn rmssd(ibi_ms: Vec<u16>) -> f64 {
     oura_analysis::ported::hrv::rmssd(&ibi_ms).unwrap_or(-1.0)
 }
 
-/// The full dashboard summary — the SAME `build_summary()` JSON the web client
-/// renders, computed from the synced SQLite DB. `tz_offset` is hours from UTC.
-///
-/// Models (sleep hypnogram / cardiovascular age / activity sessions) use a
-/// [`oura_summary::ModelRunner`]; on-device we'll pass the `.ptl` torch runner.
-/// For now [`oura_summary::NoModelRunner`] yields the signal-derived panels
-/// (vitals, cardio trend, activity profile, device & data-health, digest) — most
-/// of the dashboard — with model fields null until the torch runner is wired.
-///
-/// Returns the summary JSON string, or `{ "error": "…" }`.
+/// Returns the dashboard summary as JSON. The time offset uses hours from UTC.
+/// On iOS, the built-in model can estimate missing sleep stages.
 #[uniffi::export]
 pub fn summary_json(db_path: String, tz_offset: i64) -> String {
-    match oura_summary::build_summary(
-        std::path::Path::new(&db_path),
-        tz_offset,
-        &oura_summary::NoModelRunner,
-    ) {
+    let db = std::path::Path::new(&db_path);
+    let summary = if cfg!(target_os = "ios") {
+        oura_summary::build_summary_with_sleep(db, tz_offset)
+    } else {
+        oura_summary::build_summary(db, tz_offset, &oura_summary::NoModelRunner)
+    };
+    match summary {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "error": e.to_string() }).to_string(),
     }

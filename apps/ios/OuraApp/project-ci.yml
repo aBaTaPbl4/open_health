@@ -1,9 +1,5 @@
-# xcodegen spec for a MODEL-FREE build of OuraApp — the CI / Xcode Cloud target.
-# No libtorch / .ptl / oura.db (all gitignored local artifacts that a clean cloud
-# checkout doesn't have), so it builds from just the repo + the Rust xcframework that
-# ci_scripts/ci_post_clone.sh rebuilds. The app shows the model-free summary and can
-# sync from a real ring over BLE; the on-device hypnogram/CVA/activity models are only
-# in the local torch build (project.yml). Generate with:
+# The CI build includes the Rust sleep model. It needs no local Torch files or database.
+# Generate the project with this command.
 #   xcodegen generate --spec project-ci.yml
 name: OuraApp
 options:

@@ -159,6 +159,15 @@ struct ProfileSettingsView: View {
                     Toggle("Background sync", isOn: Binding(
                         get: { refresh.enabled }, set: { refresh.setEnabled($0) }
                     ))
+                    if refresh.enabled {
+                        Toggle("Extra sync while charging overnight", isOn: Binding(
+                            get: { refresh.overnightEnabled }, set: { refresh.setOvernightEnabled($0) }
+                        ))
+                        if refresh.overnightEnabled {
+                            Text("From 22:00 to 06:00, iOS can allow extra syncs at least 45 minutes apart.")
+                                .font(.footnote).foregroundStyle(Obs.ink2)
+                        }
+                    }
                     if let issue = refresh.issue {
                         Text(issue).font(.footnote)
                     }
@@ -191,7 +200,7 @@ struct ProfileSettingsView: View {
                 } header: {
                     Text("Apple Health")
                 } footer: {
-                    Text("Exports workouts (and removes ones the ring no longer detects), sleep stages, heart rate, HRV, resting HR, steps, active calories, and distance. Data stays on this iPhone.")
+                    Text("Choose which data to share with Apple Health. Sleep includes estimated stages when the ring lacks a full record. Blood oxygen requires direct readings and separate write access. Other data includes workouts, heart rate, HRV, resting heart rate, steps, active calories and distance. Readiness stays in Open Oura.")
                 }
             }
             .scrollContentBackground(.hidden)

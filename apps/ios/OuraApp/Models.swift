@@ -39,6 +39,13 @@ struct NightTimedSeries: Codable {
     var temp: [[Double]] = []
     var motion: [[Double]] = []
 }
+struct OxygenPacket: Codable {
+    let ring_ds: Int64
+    let captured_unix: Int64
+    let unix: Double
+    let percent: Double
+}
+
 struct NightRow: Codable, Identifiable {
     var date: String?; var ymd: String?; var start_ds: Int64?; var end_ds: Int64?
     var raw_start_ds: Int64?; var raw_end_ds: Int64?; var bedtime_adjusted: Bool?
@@ -50,6 +57,7 @@ struct NightRow: Codable, Identifiable {
     var wake_ymd: String?; var start_unix: Int64?; var end_unix: Int64?; var clock_source: String?
     var in_bed_h: Double?; var hrv_ms: Double?; var rhr: Double?
     var skin_temp: Double?; var spo2_mean: Double?
+    var spo2_packets: [OxygenPacket]?
     // model-derived (present once the hypnogram runner is wired): per-30s stage codes
     // 1=deep 2=light 3=rem 4=wake, the stage percentages, and efficiency.
     var deep_pct: Double?; var light_pct: Double?; var rem_pct: Double?
@@ -57,20 +65,38 @@ struct NightRow: Codable, Identifiable {
     var stages: [Int]? = nil
     var stages_full: [Int]? = nil
     var staging_source: String? = nil
+    var staging_issue: String? = nil
     /// The official app's main chart: 30 s stages folded into 5-minute blocks.
     var stages_5min: [Int]? = nil
-    /// Wall-clock start (unix s) of the first NSSA epoch.
+    /// Unix time of the first 30-second interval.
     var stages_t0_unix: Double? = nil
     var staging_coverage_pct: Double? = nil
     var staging_complete: Bool? = nil
     var captured_unix: Int64? = nil
     var stagingKey: String { "\(start_ds ?? 0):\(start_unix ?? captured_unix ?? 0)" }
     var hypnogram: [Int]? { stages_full ?? stages }
-    /// Stages for metrics: Oura's hypnograms verbatim, our signal estimate smoothed
-    /// (mirrors oura-summary's is_oura_staging / smooth_stages split).
     var analysisStages: [Int] {
         let st = hypnogram ?? []
-        return Sleep.isOuraStaging(staging_source) ? st : Sleep.smooth(st, 5)
+        if staging_source == "xgb" || Sleep.isOuraStaging(staging_source) { return st }
+        return Sleep.smooth(st, 5)
+    }
+    var stageLabel: String {
+        switch staging_source {
+        case "xgb": return "Estimated on this iPhone"
+        case "ring": return "Recorded by the ring"
+        case "nssa": return "Oura sleep model"
+        default: return "Estimated stages"
+        }
+    }
+    var stageMessage: String {
+        switch staging_issue {
+        case "no_dated_signals": return "No timed sleep signals. Sync the ring after waking."
+        case "missing_beats": return "Heartbeat intervals are missing. Sync the ring after waking."
+        case "missing_motion": return "Sleep movement data is missing. Sync the ring after waking."
+        case "missing_temperature": return "Sleep temperature data is missing. Sync the ring after waking."
+        case "pending": return "The app will check this night again at the next sync."
+        default: return "The app could not estimate stages for this night. Check the overnight signals and sync again."
+        }
     }
     var stagingComplete: Bool { staging_complete ?? (hypnogram?.allSatisfy { (1...4).contains($0) } ?? false) }
     var durationS: Double {
@@ -291,6 +317,27 @@ struct UndatedNight: Codable {
     var captured_unix: Int64?; var source: String?
     var reason: String?; var recoverable: Bool?
 }
+struct ReadinessContributor: Codable {
+    let key: String
+    let score: Int
+    let weight: Int
+    var label: String {
+        switch key {
+        case "resting_hr": return "Resting heart rate"
+        case "hrv_balance": return "HRV balance"
+        case "previous_night": return "Last night"
+        case "previous_day_activity": return "Previous day activity"
+        default: return key.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+struct ReadinessDay: Codable {
+    let date: String
+    let score: Int
+    let provisional: Bool
+    let nights_of_history: Int
+    let contributors: [ReadinessContributor]
+}
 struct Summary: Codable {
     var analysis_digest: String? = nil
     var analysis_version: Int? = nil
@@ -305,6 +352,7 @@ struct Summary: Codable {
     var cardio: Cardio?
     var fitness: Fitness?
     var sleepDebt: SleepDebtSummary?
+    var readiness: [ReadinessDay]?
     var illness: IllnessResult?           // on-device only (torch Symptom Radar; not in the JSON)
     /// Model-free Symptom Radar from the shared core — same biomarkers, same shape,
     /// judged against your own baseline. Used when the torch model is not present.
@@ -317,7 +365,7 @@ struct Summary: Codable {
     enum CodingKeys: String, CodingKey {
         case analysis_digest, analysis_version
         case digest, device, nights, clock, vitals, activity_profile, activity_daily, profile, cardio, fitness, error
-        case symptoms
+        case symptoms, readiness
         case sleepDebt = "sleep_debt"
     }
     init() {}
@@ -340,6 +388,7 @@ struct Summary: Codable {
         cardio = try? c.decodeIfPresent(Cardio.self, forKey: .cardio)
         fitness = try? c.decodeIfPresent(Fitness.self, forKey: .fitness)
         sleepDebt = try? c.decodeIfPresent(SleepDebtSummary.self, forKey: .sleepDebt)
+        readiness = try? c.decodeIfPresent([ReadinessDay].self, forKey: .readiness)
         symptoms = try? c.decodeIfPresent(IllnessResult.self, forKey: .symptoms)
         error = try? c.decodeIfPresent(String.self, forKey: .error)
     }

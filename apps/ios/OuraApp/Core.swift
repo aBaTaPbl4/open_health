@@ -50,8 +50,7 @@ enum SummaryCache {
 }
 
 enum Core {
-    /// Fast, model-free summary (vitals, activity ridges, device) straight from the
-    /// shared-core JSON — safe to compute on a background queue and show immediately.
+    /// The Rust summary includes local sleep estimates. Run it on a background queue.
     static func base() -> Summary {
         let path = DB.readPath()   // synced DB if present, else the bundled seed
         // the phone's actual UTC offset, so night labels / sleep windows / digest

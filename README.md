@@ -6,6 +6,28 @@ A native iOS app and local web dashboard for Oura: sleep, activity, heart rate,
 HRV and long-term trends. Built with SwiftUI and Rust, with direct Bluetooth sync
 and on-device analysis.
 
+## iPhone and Oura Ring 4
+
+```mermaid
+flowchart LR
+    A[Oura Ring 4] -->|Bluetooth| B[Open Oura on iPhone]
+    B -->|With write permission| C[Apple Health]
+    B --> D[Readiness in Open Oura]
+```
+
+This fork adds local sleep analysis to the standard iPhone build. You can use it without the private Torch files.
+
+- **Sleep**. The app keeps complete ring stages. Otherwise, a community model can estimate stages from heartbeat intervals, movement and temperature.
+- **Apple Health**. The app can share time in bed, Core, Deep, REM and Awake. The sleep report identifies estimates and explains missing signals.
+- **Blood oxygen**. The app can share one average per direct oxygen packet with a known time. Some rings supply only indirect measurements.
+- **Readiness**. The app shows a daily estimate and its contributing factors. It marks the score as preliminary until it has 14 qualifying nights.
+- **Background sync**. The app requests local times of 00:00, 06:00, 12:00 and 18:00. Extra sync during overnight charging is optional.
+
+iOS decides when background tasks run. The model can miss stages when signals are incomplete.
+These estimates have no clinical validation. The screenshots below show the original Ring 5 app.
+
+See the [iPhone fork review](docs/iphone-fork-review.md) for source links, test results and recommended improvements.
+
 <p align="center">
   <img src="docs/screenshots/overview.png" width="32%" alt="Daily overview with sleep, activity and vital trends" />
   <img src="docs/screenshots/sleep.png" width="32%" alt="Sleep report with sleep stages and overnight signals" />
@@ -29,6 +51,6 @@ For direct iPhone updates, follow the [phone release procedure](apps/ios/PHONE_R
 cargo run --release -p oura-cli -- dashboard
 ```
 
-[Dashboard guide](dashboard/README.md) · [Algorithms](docs/algorithms/README.md) · [Architecture](docs/clients-web-and-ios.md) · [macOS setup](docs/macos-setup.md)
+[Dashboard guide](dashboard/README.md) · [Algorithms](docs/algorithms/README.md) · [Architecture](docs/clients.md) · [macOS setup](docs/macos-setup.md)
 
 MIT licensed. See [LICENSE](LICENSE).

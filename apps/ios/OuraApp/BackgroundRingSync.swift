@@ -8,24 +8,33 @@ final class BackgroundRingSync: ObservableObject {
     static let shared = BackgroundRingSync()
     private static let hours = [0, 6, 12, 18]
     static let identifier = Bundle.main.bundleIdentifier! + ".ring-refresh"
+    static let overnightIdentifier = Bundle.main.bundleIdentifier! + ".ring-overnight"
     private static let preference = "ring.background.enabled"
+    private static let overnightPreference = "ring.overnight.enabled"
+    private static let overnightAttempt = "ring.overnight.attempt"
     private static let pending = "ring.background.next"
     private static let attempted = "ring.background.attempt"
     private static let completed = "ring.background.success"
 
     @Published private(set) var enabled: Bool
+    @Published private(set) var overnightEnabled: Bool
     @Published private(set) var next = UserDefaults.standard.object(forKey: pending) as? Date
     @Published private(set) var lastSuccess = UserDefaults.standard.object(forKey: completed) as? Date
-    @Published private(set) var issue: String?
+    @Published private var refreshIssue: String?
+    @Published private var overnightIssue: String?
+    var issue: String? { refreshIssue ?? overnightIssue }
 
     private var registered = false
+    private var overnightRegistered = false
     private var activeTask: BGTask?
     private var worker: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
 
     private init() {
         let initial = Bundle.main.object(forInfoDictionaryKey: "OpenOuraBackgroundSyncDefault") as? String
-        enabled = UserDefaults.standard.object(forKey: Self.preference) as? Bool ?? (initial == "YES")
+        let background = UserDefaults.standard.object(forKey: Self.preference) as? Bool ?? (initial == "YES")
+        enabled = background
+        overnightEnabled = background && UserDefaults.standard.bool(forKey: Self.overnightPreference)
     }
 
     func register() {
@@ -33,14 +42,34 @@ final class BackgroundRingSync: ObservableObject {
         registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.identifier, using: .main) { task in
             MainActor.assumeIsolated { self.start(task) }
         }
-        if !registered { issue = "iOS could not register background sync. Open the app to sync." }
+        overnightRegistered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.overnightIdentifier, using: .main) { task in
+            MainActor.assumeIsolated { self.start(task) }
+        }
+        if !registered { refreshIssue = "iOS could not register background sync. Open the app to sync." }
     }
 
     func setEnabled(_ value: Bool) {
         enabled = value
         UserDefaults.standard.set(value, forKey: Self.preference)
-        if !value { cancel() }
+        if !value {
+            overnightEnabled = false
+            UserDefaults.standard.removeObject(forKey: Self.overnightPreference)
+            cancel()
+        }
         prepare()
+    }
+
+    func setOvernightEnabled(_ value: Bool) {
+        guard enabled, value != overnightEnabled else { return }
+        overnightEnabled = value
+        UserDefaults.standard.set(value, forKey: Self.overnightPreference)
+        if !value {
+            cancelOvernight()
+        } else if Keychain.loadKey() != nil {
+            submitOvernight(at: Date())
+        } else {
+            overnightIssue = "Pair your ring to use overnight sync."
+        }
     }
 
     var due: Bool {
@@ -52,17 +81,19 @@ final class BackgroundRingSync: ObservableObject {
         let status = Keychain.setBackgroundAccess(enabled)
         if status == errSecItemNotFound {
             cancel()
-            issue = enabled ? "Pair your ring to use background sync." : nil
+            refreshIssue = enabled ? "Pair your ring to use background sync." : nil
             return
         }
         guard status == errSecSuccess else {
-            issue = "Could not update key access. Unlock this iPhone and open the app again."
+            refreshIssue = "Could not update key access. Unlock this iPhone and open the app again."
             dlog("background", "Keychain update failed with status \(status).")
             return
         }
-        issue = nil
+        refreshIssue = nil
         guard enabled else { return }
-        submitNext(after: Date())
+        let now = Date()
+        submitNext(after: now)
+        if overnightEnabled { submitOvernight(at: now) }
     }
 
     static func nextDate(after date: Date, calendar: Calendar) -> Date? {
@@ -74,7 +105,7 @@ final class BackgroundRingSync: ObservableObject {
 
     private func submitNext(after now: Date) {
         guard let date = Self.nextDate(after: now, calendar: .autoupdatingCurrent) else {
-            issue = "Could not calculate the next sync time. Check Date & Time in Settings."
+            refreshIssue = "Could not calculate the next sync time. Check Date & Time in Settings."
             return
         }
         let request = BGAppRefreshTaskRequest(identifier: Self.identifier)
@@ -83,17 +114,62 @@ final class BackgroundRingSync: ObservableObject {
             try BGTaskScheduler.shared.submit(request)
             next = date
             UserDefaults.standard.set(date, forKey: Self.pending)
-            issue = UIApplication.shared.backgroundRefreshStatus == .available
+            refreshIssue = UIApplication.shared.backgroundRefreshStatus == .available
                 ? nil : "Background refresh is unavailable. Check Settings and Low Power Mode."
         } catch {
             next = nil
             UserDefaults.standard.removeObject(forKey: Self.pending)
-            issue = "iOS could not schedule sync. Check Background App Refresh in Settings."
+            refreshIssue = "iOS could not schedule sync. Check Background App Refresh in Settings."
             dlog("background", "Could not schedule sync: \(error)")
         }
     }
 
+    static func isOvernight(_ date: Date, calendar: Calendar) -> Bool {
+        let hour = calendar.component(.hour, from: date)
+        return hour >= 22 || hour < 6
+    }
+
+    static func overnightRequest(now: Date, lastAttempt: Date?, calendar: Calendar) -> BGProcessingTaskRequest? {
+        var date = now
+        if let lastAttempt, lastAttempt <= now {
+            date = max(now, lastAttempt.addingTimeInterval(45 * 60))
+        }
+        if !isOvernight(date, calendar: calendar) {
+            let start = DateComponents(hour: 22, minute: 0, second: 0)
+            guard let next = calendar.nextDate(after: date, matching: start, matchingPolicy: .nextTime) else { return nil }
+            date = next
+        }
+        let request = BGProcessingTaskRequest(identifier: overnightIdentifier)
+        request.requiresExternalPower = true
+        request.requiresNetworkConnectivity = false
+        request.earliestBeginDate = date
+        return request
+    }
+
+    private func submitOvernight(at now: Date) {
+        let last = UserDefaults.standard.object(forKey: Self.overnightAttempt) as? Date
+        guard overnightRegistered,
+              let request = Self.overnightRequest(now: now, lastAttempt: last, calendar: .autoupdatingCurrent) else {
+            overnightIssue = "Could not prepare overnight sync. Open the app to sync."
+            return
+        }
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            overnightIssue = nil
+        } catch {
+            overnightIssue = "iOS could not schedule overnight sync. Check Background App Refresh in Settings."
+            dlog("background", "Could not schedule overnight sync: \(error)")
+        }
+    }
+
+    private func cancelOvernight() {
+        if let task = activeTask, task.identifier == Self.overnightIdentifier { stop(task) }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.overnightIdentifier)
+        overnightIssue = nil
+    }
+
     func cancel() {
+        cancelOvernight()
         if let task = activeTask { stop(task) }
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.identifier)
         next = nil
@@ -101,22 +177,40 @@ final class BackgroundRingSync: ObservableObject {
     }
 
     private func start(_ task: BGTask) {
-        guard enabled, activeTask == nil else {
+        let overnight = task.identifier == Self.overnightIdentifier
+        guard enabled, !overnight || overnightEnabled else {
             task.setTaskCompleted(success: false)
             return
         }
         let now = Date()
-        UserDefaults.standard.set(now, forKey: Self.attempted)
-        submitNext(after: now)
+        if overnight {
+            let inWindow = Self.isOvernight(now, calendar: .autoupdatingCurrent)
+            if inWindow { UserDefaults.standard.set(now, forKey: Self.overnightAttempt) }
+            submitOvernight(at: now)
+            guard inWindow else {
+                task.setTaskCompleted(success: true)
+                return
+            }
+        } else {
+            UserDefaults.standard.set(now, forKey: Self.attempted)
+            submitNext(after: now)
+        }
+        // iOS can deliver both requests together. Preserve both schedules and use one ring connection.
+        guard activeTask == nil else {
+            task.setTaskCompleted(success: false)
+            return
+        }
         activeTask = task
         task.expirationHandler = { [weak task] in
             Task { @MainActor in
                 if let task { self.stop(task) }
             }
         }
-        deadline = Task {
-            do { try await Task.sleep(for: .seconds(25)) } catch { return }
-            self.stop(task)
+        if !overnight {
+            deadline = Task {
+                do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                self.stop(task)
+            }
         }
         worker = Task {
             guard !Task.isCancelled else { return }
