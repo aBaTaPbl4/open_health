@@ -3,6 +3,18 @@
 On 20 December 2026, we checked 65 other public forks for Oura Ring 4 and Apple Health.
 We compared branch histories and inspected selected changes. The test results below cover this fork only.
 
+## Ring 4 firmware updates
+
+**High priority (P1) · Planned**
+
+Open Oura shows the installed firmware version under **Device**. It cannot install updates yet.
+The goal is to install official Ring 4 firmware from the iPhone without the Oura app or a subscription.
+
+- Check for compatible releases without sending health data or the ring serial number.
+- Verify the source and integrity of each update. Require the owner's confirmation before installation.
+- Test interrupted updates and recovery without a factory reset.
+- Verify that the ring stays paired and retains unsynced data. Check Apple Health for missing or duplicate entries.
+
 ## What this fork uses
 
 ```mermaid
