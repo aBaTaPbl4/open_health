@@ -328,18 +328,21 @@ final class RingSync: ObservableObject {
     static let shared = RingSync()
 
     enum Source: String {
-        case manual, automatic, resume, background
+        case manual, automatic, resume, background, processing
+
+        var backgroundConnection: Bool { self == .background || self == .processing }
 
         var attempts: Int {
             switch self {
             case .manual: return 6
             case .resume: return 3
-            case .automatic, .background: return 1
+            case .automatic, .background, .processing: return 1
             }
         }
     }
 
     private(set) var backgroundRun = false
+    private(set) var connectionInterrupted = false
     @Published var status: String = ""
     @Published var busy = false
     @Published private(set) var exportStatus: String?
@@ -414,6 +417,14 @@ final class RingSync: ObservableObject {
         if !incomplete, let lastSuccess, now.timeIntervalSince(lastSuccess) < automaticSyncCooldown { return false }
         if !paused, let lastAttempt, now.timeIntervalSince(lastAttempt) < 60 { return false }
         return true
+    }
+
+    static func connectionInterrupted(by error: Error) -> Bool {
+        switch error {
+        case BLEError.disconnected, BLEError.timedOut, BLEError.ringNotAdvertising: return true
+        case SyncError.Interrupted(let reason): return reason == "transport closed"
+        default: return false
+        }
     }
 
     /// Opportunistic refresh used at launch and when returning to the app. It never
@@ -553,7 +564,7 @@ final class RingSync: ObservableObject {
         let t = BLETransport(preferredPeripheralID: preferredPeripheralID, excludedPeripheralIDs: [], background: false)
         transport = t
         do {
-            try await t.connect()
+            try await t.connect(shortRefresh: false)
         } catch {
             dlog("reset", "BLE connect FAILED: \(error)")
             status = "couldn't connect (\(error)) — put the ring on its charger next to this iPhone"
@@ -618,7 +629,7 @@ final class RingSync: ObservableObject {
         let t = BLETransport(preferredPeripheralID: nil, excludedPeripheralIDs: [], background: false)
         transport = t
         do {
-            try await t.connect()
+            try await t.connect(shortRefresh: false)
         } catch {
             dlog("pair", "BLE connect FAILED: \(error)")
             if case BLEError.poweredOff = error {
@@ -663,7 +674,8 @@ final class RingSync: ObservableObject {
     @discardableResult
     func run(keyHex: String, source: Source) async -> SyncReport? {
         guard !busy else { return nil }
-        let background = source == .background
+        let background = source.backgroundConnection
+        connectionInterrupted = false
         if background && !hasSavedPeripheral { return nil }
         connectionIssue = nil
         lastReport = nil   // clear any prior success so a failed retry isn't read as one
@@ -699,7 +711,7 @@ final class RingSync: ObservableObject {
     }
 
     private func transfer(key: String, source: Source) async -> SyncReport? {
-        let background = source == .background
+        let background = source.backgroundConnection
         guard !paused, !Task.isCancelled, background || WorkCoordinator.shared.available else { return nil }
         markedIncompleteThisRun = false
         // A multi-hour first sync must not die because the screen locked; SyncView
@@ -750,8 +762,9 @@ final class RingSync: ObservableObject {
                                  excludedPeripheralIDs: excludedPeripherals, background: background)
             transport = t
             do {
-                try await t.connect()
+                try await t.connect(shortRefresh: source == .background)
             } catch {
+                connectionInterrupted = Self.connectionInterrupted(by: error)
                 if paused { status = "Sync paused. Return to the app to resume."; return nil }
                 dlog("sync", "BLE connect FAILED: \(error)")
                 // the ring advertises reliably only ON its charger (low-power adv when
@@ -822,6 +835,7 @@ final class RingSync: ObservableObject {
                 UserDefaults.standard.set(completedAt.timeIntervalSince1970,
                                           forKey: Self.lastSuccessfulSyncKey)
                 clearIncompleteSync()
+                BackgroundRingSync.shared.cancelContinuation()
                 if !background { BackgroundRingSync.shared.prepare() }
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
                 status = "Sync complete."
@@ -839,7 +853,10 @@ final class RingSync: ObservableObject {
                 pump?.cancel()
                 pump = nil
                 t.disconnect() // release the (possibly half-dead) link before retrying
-                if background { return nil }
+                if background {
+                    connectionInterrupted = Self.connectionInterrupted(by: error)
+                    return nil
+                }
                 if Self.isAuthenticationFailure(error) {
                     if let badID = t.connectedPeripheralID,
                        excludedPeripherals.count < 2,

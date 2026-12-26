@@ -8,7 +8,8 @@ final class BackgroundRingSyncTests: XCTestCase {
     func testAppPermitsRefreshAndOvernightTasksAndKeepsBluetooth() {
         let bundle = Bundle.main
         XCTAssertEqual(bundle.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
-                       [BackgroundRingSync.identifier, BackgroundRingSync.overnightIdentifier])
+                       [BackgroundRingSync.identifier, BackgroundRingSync.overnightIdentifier,
+                        BackgroundRingSync.continuationIdentifier])
         let modes = bundle.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
         XCTAssertTrue(modes.contains("fetch"))
         XCTAssertTrue(modes.contains("processing"))
@@ -109,12 +110,39 @@ final class BackgroundRingSyncTests: XCTestCase {
     }
 
     @MainActor
-    func testBackgroundUsesOneAttemptAndPreservesForegroundLimits() {
+    func testBackgroundStartsWithOneAttemptAndPreservesForegroundLimits() {
         XCTAssertEqual(RingSync.Source.background.attempts, 1)
         XCTAssertEqual(RingSync.Source.automatic.attempts, 1)
         XCTAssertEqual(RingSync.Source.resume.attempts, 3)
         XCTAssertEqual(RingSync.Source.manual.attempts, 6)
         XCTAssertEqual(RingSync.automaticSyncCooldown, 180)
+    }
+
+    @MainActor
+    func testBackgroundRecognizesConnectionLossAndTimeout() {
+        XCTAssertTrue(RingSync.connectionInterrupted(by: SyncError.Interrupted(reason: "transport closed")))
+        XCTAssertTrue(RingSync.connectionInterrupted(by: BLEError.disconnected))
+        XCTAssertTrue(RingSync.connectionInterrupted(by: BLEError.timedOut(stage: "connecting")))
+        XCTAssertTrue(RingSync.connectionInterrupted(by: BLEError.ringNotAdvertising(otherDevices: 0)))
+        XCTAssertFalse(RingSync.connectionInterrupted(by: SyncError.Interrupted(reason: "paused")))
+        XCTAssertFalse(RingSync.connectionInterrupted(by: BLEError.poweredOff))
+        XCTAssertFalse(RingSync.connectionInterrupted(by: SyncError.Failed("authentication failed")))
+    }
+
+    @MainActor
+    func testContinuationHasItsOwnRequestAndUsesOnlyTheSavedRing() {
+        let now = Date()
+        let request = BackgroundRingSync.continuationRequest(after: now)
+        XCTAssertEqual(request.identifier, BackgroundRingSync.continuationIdentifier)
+        XCTAssertNotEqual(request.identifier, BackgroundRingSync.identifier)
+        XCTAssertNotEqual(request.identifier, BackgroundRingSync.overnightIdentifier)
+        XCTAssertEqual(request.earliestBeginDate, now.addingTimeInterval(60))
+        XCTAssertFalse(request.requiresExternalPower)
+        XCTAssertFalse(request.requiresNetworkConnectivity)
+        XCTAssertTrue(RingSync.Source.processing.backgroundConnection)
+        XCTAssertTrue(RingSync.Source.background.backgroundConnection)
+        XCTAssertEqual(RingSync.Source.processing.attempts, 1)
+        XCTAssertFalse(RingSync.Source.resume.backgroundConnection)
     }
 
     func testBackgroundSkipsAnOccupiedDatabaseAndCanRetry() async {

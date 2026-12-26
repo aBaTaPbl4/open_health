@@ -1062,7 +1062,7 @@ struct RootView: View {
             let full: Summary = await withCheckedContinuation { completion in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let summary = run.perform {
-                        let base = Core.base()
+                        let base = Core.foregroundSummary(read: Core.base, cancelled: { run.isCancelled })
                         #if TORCH
                         return base.error == nil && !run.isCancelled
                             ? Core.withModels(base, previous: previous, progress: progress) : base

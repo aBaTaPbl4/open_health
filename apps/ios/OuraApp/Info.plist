@@ -34,6 +34,7 @@
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).ring-refresh</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).ring-overnight</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).ring-continue</string>
 	</array>
 	<key>OpenOuraBackgroundSyncDefault</key>
 	<string>$(OPEN_OURA_BACKGROUND_SYNC)</string>

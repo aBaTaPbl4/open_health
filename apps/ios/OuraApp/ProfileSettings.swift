@@ -205,13 +205,23 @@ struct ProfileSettingsView: View {
                     if refresh.enabled, let next = refresh.next {
                         LabeledContent("Next attempt after", value: next.formatted(date: .abbreviated, time: .shortened))
                     }
+                    if let attempt = refresh.lastAttempt {
+                        LabeledContent("Last background attempt", value: attempt.formatted(date: .abbreviated, time: .shortened))
+                        if let source = refresh.lastSource { LabeledContent("Started by", value: source) }
+                    } else if refresh.enabled {
+                        Text("No background attempt yet. Check Background App Refresh in Settings.")
+                            .font(.footnote)
+                    }
                     if let last = refresh.lastSuccess {
                         LabeledContent("Last background sync", value: last.formatted(date: .abbreviated, time: .shortened))
+                    } else if let last = refresh.previousRingRead {
+                        LabeledContent("Last ring read before update", value: last.formatted(date: .abbreviated, time: .shortened))
                     }
+                    if let result = refresh.lastResult { Text(result).font(.footnote) }
                 } header: {
                     Text("Ring sync")
                 } footer: {
-                    Text("Open Oura requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. After the first unlock, Open Oura can use the pairing key while this iPhone is locked.")
+                    Text("Leave Open Oura in the app switcher. If you force quit, open the app again. Unlock this iPhone once after each restart. Open Oura requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. For a timed automation, use Sync Ring in Shortcuts.")
                 }
 
                 Section {

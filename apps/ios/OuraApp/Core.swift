@@ -50,6 +50,20 @@ enum SummaryCache {
 }
 
 enum Core {
+    static func foregroundSummary(read: () -> Summary, cancelled: () -> Bool) -> Summary {
+        var result = read()
+        var previous = Int.max
+        // Each read gives the model two seconds. Limit repeat scans of large databases.
+        for _ in 0..<2 {
+            guard result.error == nil, !cancelled() else { break }
+            let pending = result.nights.lazy.filter { $0.staging_issue == "pending" }.count
+            guard pending > 0, pending < previous else { break }
+            previous = pending
+            result = read()
+        }
+        return result
+    }
+
     /// The Rust summary includes local sleep estimates. Run it on a background queue.
     static func base() -> Summary {
         let path = DB.readPath()   // synced DB if present, else the bundled seed

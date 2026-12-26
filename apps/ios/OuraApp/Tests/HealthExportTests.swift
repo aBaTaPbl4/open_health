@@ -62,6 +62,14 @@ final class HealthExportTests: XCTestCase {
         XCTAssertTrue(exported.allSatisfy { $0.endDate <= from || $0.startDate >= from.addingTimeInterval(300) })
         XCTAssertEqual(exported.reduce(0.0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }, 28_500)
 
+        let longerGap = "DELETE FROM events WHERE tag = 0x72 AND ring_timestamp >= 36000 AND ring_timestamp < 63000"
+        XCTAssertEqual(sqlite3_exec(db, longerGap, nil, nil, nil), SQLITE_OK)
+        let recoveredJSON = summaryJson(dbPath: file.path, tzOffset: 0)
+        let recovered = try JSONDecoder().decode(Summary.self, from: Data(recoveredJSON.utf8))
+        let segments = HealthExport.buildSamples(recovered, types: [sleep]).compactMap { $0 as? HKCategorySample }.dropFirst()
+        XCTAssertTrue(segments.allSatisfy { $0.endDate <= from || $0.startDate >= from.addingTimeInterval(2700) })
+        XCTAssertEqual(segments.reduce(0.0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }, 26_100)
+
         XCTAssertEqual(sqlite3_exec(db, "DELETE FROM events WHERE tag = 0x60", nil, nil, nil), SQLITE_OK)
         let incomplete = summaryJson(dbPath: file.path, tzOffset: 0)
         let missing = try JSONDecoder().decode(Summary.self, from: Data(incomplete.utf8))
@@ -322,6 +330,23 @@ final class HealthExportTests: XCTestCase {
     func testCancelledJobCannotStartAQueuedHealthExport() async {
         let success = await HealthExport.shared.pushInBackground(Summary()) { false }
         XCTAssertFalse(success)
+    }
+
+    func testPartialSleepFillsOnlyPreviouslyEmptyIntervals() throws {
+        let type = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_000_150)
+        night.stages_full = [0, 3, 0, 0, 0]
+        let saved = HealthExport.buildSamples(Summary(nights: [night]), types: [type])
+        night.stages_full = [2, 2, 2, 0, 1]
+        let latest = Summary(nights: [night])
+        func additions(_ previous: [HKObject]) -> [HKObject] {
+            let safe = HealthExport.protectExistingStages(latest, existing: previous)
+            return HealthExport.samplesToSave(HealthExport.buildSamples(safe, types: [type]), existing: previous)
+        }
+        let fresh = try XCTUnwrap(additions(saved) as? [HKCategorySample])
+        XCTAssertEqual(fresh.map { $0.startDate.timeIntervalSince1970 - 1_800_000_000 }.sorted(), [0, 60, 120])
+        XCTAssertTrue(fresh.allSatisfy { $0.endDate.timeIntervalSince($0.startDate) == 30 })
+        XCTAssertTrue(additions(saved + fresh).isEmpty)
     }
 
     func testIncompleteSummaryCannotRemoveSavedSleepStages() throws {

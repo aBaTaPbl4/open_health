@@ -9,16 +9,24 @@ final class BackgroundRingSync: ObservableObject {
     private static let hours = [0, 6, 12, 18]
     static let identifier = Bundle.main.bundleIdentifier! + ".ring-refresh"
     static let overnightIdentifier = Bundle.main.bundleIdentifier! + ".ring-overnight"
+    static let continuationIdentifier = Bundle.main.bundleIdentifier! + ".ring-continue"
     private static let preference = "ring.background.enabled"
     private static let overnightPreference = "ring.overnight.enabled"
     private static let overnightAttempt = "ring.overnight.attempt"
     private static let pending = "ring.background.next"
     private static let attempted = "ring.background.attempt"
-    private static let completed = "ring.background.success"
+    private static let completed = "ring.background.finished"
+    private static let resultKey = "ring.background.result"
+    private static let sourceKey = "ring.background.source"
+    private static let connectionIssue = "Bluetooth lost the connection or took too long to connect."
 
     @Published private(set) var enabled: Bool
     @Published private(set) var overnightEnabled: Bool
     @Published private(set) var next = UserDefaults.standard.object(forKey: pending) as? Date
+    @Published private(set) var lastAttempt = UserDefaults.standard.object(forKey: attempted) as? Date
+    @Published private(set) var lastSource = UserDefaults.standard.string(forKey: sourceKey)
+    let previousRingRead = UserDefaults.standard.object(forKey: "ring.background.success") as? Date
+    @Published private(set) var lastResult = UserDefaults.standard.string(forKey: resultKey)
     @Published private(set) var lastSuccess = UserDefaults.standard.object(forKey: completed) as? Date
     @Published private(set) var lastShortcutSyncAt: Date?
     @Published private var refreshIssue: String?
@@ -27,6 +35,7 @@ final class BackgroundRingSync: ObservableObject {
 
     private var registered = false
     private var overnightRegistered = false
+    private var continuationRegistered = false
     private var activeTask: BGTask?
     private var shortcutTask: Task<Bool, Error>?
     private var worker: Task<Void, Never>?
@@ -45,6 +54,9 @@ final class BackgroundRingSync: ObservableObject {
             MainActor.assumeIsolated { self.start(task) }
         }
         overnightRegistered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.overnightIdentifier, using: .main) { task in
+            MainActor.assumeIsolated { self.start(task) }
+        }
+        continuationRegistered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.continuationIdentifier, using: .main) { task in
             MainActor.assumeIsolated { self.start(task) }
         }
         if !registered { refreshIssue = "iOS could not register background sync. Open the app to sync." }
@@ -164,6 +176,34 @@ final class BackgroundRingSync: ObservableObject {
         }
     }
 
+    static func continuationRequest(after attempt: Date) -> BGProcessingTaskRequest {
+        let request = BGProcessingTaskRequest(identifier: continuationIdentifier)
+        request.requiresExternalPower = false
+        request.requiresNetworkConnectivity = false
+        request.earliestBeginDate = attempt.addingTimeInterval(60)
+        return request
+    }
+
+    private func requestContinuation(reason: String) {
+        guard enabled else { return }
+        guard continuationRegistered else {
+            recordResult("\(reason) Open the app near the ring to finish syncing.")
+            return
+        }
+        do {
+            try BGTaskScheduler.shared.submit(Self.continuationRequest(after: Date()))
+            recordResult("\(reason) Open Oura asked iOS for one more attempt.")
+        } catch {
+            dlog("background", "iOS rejected the request to continue the transfer. \(error)")
+            recordResult("\(reason) iOS could not schedule another attempt. Open the app near the ring.")
+        }
+    }
+
+    func cancelContinuation() {
+        guard continuationRegistered else { return }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.continuationIdentifier)
+    }
+
     private func cancelOvernight() {
         if let task = activeTask, task.identifier == Self.overnightIdentifier { stop(task) }
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.overnightIdentifier)
@@ -174,12 +214,14 @@ final class BackgroundRingSync: ObservableObject {
         cancelOvernight()
         if let task = activeTask { stop(task) }
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.identifier)
+        cancelContinuation()
         next = nil
         UserDefaults.standard.removeObject(forKey: Self.pending)
     }
 
     private func start(_ task: BGTask) {
         let overnight = task.identifier == Self.overnightIdentifier
+        let scheduled = task.identifier == Self.identifier
         guard enabled, !overnight || overnightEnabled else {
             task.setTaskCompleted(success: false)
             return
@@ -193,22 +235,23 @@ final class BackgroundRingSync: ObservableObject {
                 task.setTaskCompleted(success: true)
                 return
             }
-        } else {
-            UserDefaults.standard.set(now, forKey: Self.attempted)
+        } else if scheduled {
             submitNext(after: now)
         }
-        // iOS can deliver both requests together. Preserve both schedules and use one ring connection.
+        // iOS can deliver several requests together. Use one ring connection.
         guard activeTask == nil, shortcutTask == nil else {
             task.setTaskCompleted(success: false)
             return
         }
         activeTask = task
+        let source = overnight ? "Overnight sync" : "Continue transfer"
+        beginAttempt(at: now, source: scheduled ? "Scheduled sync" : source)
         task.expirationHandler = { [weak task] in
             Task { @MainActor in
                 if let task { self.stop(task) }
             }
         }
-        if !overnight {
+        if scheduled {
             deadline = Task {
                 do { try await Task.sleep(for: .seconds(25)) } catch { return }
                 self.stop(task)
@@ -221,13 +264,58 @@ final class BackgroundRingSync: ObservableObject {
         }
     }
 
+    private func beginAttempt(at date: Date, source: String) {
+        lastAttempt = date
+        UserDefaults.standard.set(date, forKey: Self.attempted)
+        lastSource = source
+        UserDefaults.standard.set(source, forKey: Self.sourceKey)
+        dlog("background", "\(source) started.")
+        recordResult("Sync started. If it does not finish, open the app near the ring.")
+    }
+
+    private func recordResult(_ message: String) {
+        lastResult = message
+        UserDefaults.standard.set(message, forKey: Self.resultKey)
+        dlog("background", message)
+    }
+
+    private func completeTransfer(exported: Bool) {
+        guard exported else {
+            recordResult("The ring synced. Open the app to retry the Apple Health export.")
+            return
+        }
+        lastSuccess = Date()
+        UserDefaults.standard.set(lastSuccess, forKey: Self.completed)
+        recordResult(HealthExport.shared.enabled
+            ? "Ring sync finished. Apple Health reported no export error. Open the app to check earlier entries."
+            : "Ring sync finished. Apple Health export is off.")
+    }
+
     private func refresh(_ task: BGTask) async -> Bool {
         let ring = RingSync.shared
-        guard !ring.busy, let key = Keychain.loadKey() else { return false }
-        guard await ring.run(keyHex: key, source: .background) != nil, !Task.isCancelled else { return false }
-        lastSuccess = ring.lastSuccessfulSyncAt
-        UserDefaults.standard.set(lastSuccess, forKey: Self.completed)
-        return await exportToHealth { self.activeTask === task }
+        guard !ring.busy else {
+            recordResult("Another sync was active. Check the last sync time.")
+            return false
+        }
+        guard ring.hasSavedPeripheral, let key = Keychain.loadKey() else {
+            recordResult("The paired ring was unavailable. Unlock this iPhone and sync in Open Oura.")
+            return false
+        }
+        let scheduled = task.identifier == Self.identifier
+        let report = await ring.run(keyHex: key, source: scheduled ? .background : .processing)
+        guard activeTask === task, !Task.isCancelled else { return false }
+        guard report != nil else {
+            if scheduled && ring.connectionInterrupted {
+                requestContinuation(reason: Self.connectionIssue)
+            } else {
+                recordResult("Ring sync failed. Check Bluetooth and keep the ring near this iPhone.")
+            }
+            return false
+        }
+        let complete = await exportToHealth { self.activeTask === task }
+        guard activeTask === task, !Task.isCancelled else { return false }
+        completeTransfer(exported: complete)
+        return complete
     }
 
     enum ShortcutError: LocalizedError, Equatable {
@@ -256,6 +344,7 @@ final class BackgroundRingSync: ObservableObject {
         try Self.checkShortcutAccess(unlocked: UIApplication.shared.isProtectedDataAvailable,
                                      backgroundEnabled: enabled, busy: ring.busy || activeTask != nil || shortcutTask != nil,
                                      hasRing: ring.hasSavedPeripheral)
+        beginAttempt(at: Date(), source: "Sync Ring shortcut")
         let work = Task {
             try Task.checkCancellation()
             guard let key = Keychain.loadKey() else {
@@ -271,6 +360,7 @@ final class BackgroundRingSync: ObservableObject {
                 self.shortcutTask?.isCancelled == false && (self.enabled || UIApplication.shared.isProtectedDataAvailable)
             }
             try Task.checkCancellation()
+            self.completeTransfer(exported: complete)
             return complete
         }
         shortcutTask = work
@@ -297,8 +387,17 @@ final class BackgroundRingSync: ObservableObject {
                 work.cancel()
             }
         } catch is CancellationError {
+            recordResult("The shortcut stopped. Open the app to finish syncing.")
             try Task.checkCancellation()
+            if ring.hasIncompleteSync { requestContinuation(reason: "The shortcut ran out of time.") }
             throw ShortcutError.interrupted
+        } catch {
+            if enabled, (error as? ShortcutError) == .failed, ring.connectionInterrupted {
+                requestContinuation(reason: Self.connectionIssue)
+            } else {
+                recordResult(error.localizedDescription)
+            }
+            throw error
         }
     }
 
@@ -317,8 +416,12 @@ final class BackgroundRingSync: ObservableObject {
 
     private func stop(_ task: BGTask) {
         guard activeTask === task else { return }
+        recordResult("Background time ended. Open the app to finish syncing.")
         worker?.cancel()
-        if RingSync.shared.backgroundRun { RingSync.shared.pause() }
+        if RingSync.shared.backgroundRun {
+            RingSync.shared.pause()
+            if task.identifier == Self.identifier { requestContinuation(reason: "Background time ended during the transfer.") }
+        }
         finish(task, success: false)
     }
 

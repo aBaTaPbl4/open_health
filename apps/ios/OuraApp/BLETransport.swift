@@ -126,14 +126,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             queue: bleQueue)
     }
 
-    /// Scan → connect → discover. Resolves once the write characteristic is ready
-    /// and notifications are subscribed.
-    ///
-    /// The default budget mirrors the desktop client, which allows 25 s of scanning
-    /// plus 30 s for connect + discovery: a worn ring advertises in low-power mode
-    /// only intermittently, so 20 s of scan alone was routinely not enough.
-    func connect() async throws {
-        let timeout: TimeInterval = background ? 15 : 50
+    func connect(shortRefresh: Bool) async throws {
+        let timeout: TimeInterval = shortRefresh ? 15 : 50
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in

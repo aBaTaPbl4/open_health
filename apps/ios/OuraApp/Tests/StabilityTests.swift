@@ -3,6 +3,37 @@ import SQLite3
 @testable import OuraApp
 
 final class StabilityTests: XCTestCase {
+    func testForegroundAnalysisContinuesOnlyWhilePendingNightsDecrease() {
+        var night = NightRow()
+        night.staging_issue = "pending"
+        let pending = Summary(nights: [night])
+        night.staging_issue = "missing_motion"
+        let incomplete = Summary(nights: [night])
+        var reads = 0
+        let result = Core.foregroundSummary(read: {
+            reads += 1
+            return reads == 1 ? pending : incomplete
+        }, cancelled: { false })
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(result.nights.first?.staging_issue, "missing_motion")
+        reads = 0
+        let repeatRead = {
+            reads += 1
+            return pending
+        }
+        _ = Core.foregroundSummary(read: repeatRead, cancelled: { false })
+        XCTAssertEqual(reads, 2)
+        reads = 0
+        _ = Core.foregroundSummary(read: repeatRead, cancelled: { true })
+        XCTAssertEqual(reads, 1)
+        reads = 0
+        _ = Core.foregroundSummary(read: {
+            reads += 1
+            return Summary(nights: Array(repeating: pending.nights[0], count: 4 - reads))
+        }, cancelled: { false })
+        XCTAssertEqual(reads, 3)
+    }
+
     func testSummaryCachePreservesAnalysisIdentity() throws {
         var summary = Summary()
         summary.analysis_digest = "10:20:2:15"

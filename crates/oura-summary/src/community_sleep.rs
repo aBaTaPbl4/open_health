@@ -1,5 +1,6 @@
 use super::{
     hypnogram, Demographics, Night, RingClock, EPOCH_ALIGNMENT_SLACK_S, MAX_SLEEP_SUPPORT_GAP_DS,
+    MIN_DERIVED_BED_DS,
 };
 use oura_analysis::ported::sleepstaging::{events, pipeline};
 use serde_json::{json, Value};
@@ -167,7 +168,8 @@ pub(super) fn estimate(
                 && (last_end - end).abs() <= 30.0
                 && !stages.is_empty()
                 && (stages.len() as f64 - expected).abs() <= 2.0
-                && stages.iter().all(|s| (1..=4).contains(s))
+                && stages.iter().all(|s| (0..=4).contains(s))
+                && stages.iter().any(|&s| s != 0)
         };
         let cached = cache.remove(&key).filter(|v| v.as_ref().is_none_or(valid));
         let prediction = if let Some(saved) = cached {
@@ -219,7 +221,7 @@ fn window(
         return None;
     }
     let mut hash = DefaultHasher::new();
-    ("xgb-v2", night.captured_unix, scalars.map(f32::to_bits)).hash(&mut hash);
+    ("xgb-v3", night.captured_unix, scalars.map(f32::to_bits)).hash(&mut hash);
     for ds in [night.start_ds, night.end_ds] {
         let time = clock.resolve(ds, night.captured_unix);
         if !time.source.is_dated() {
@@ -292,9 +294,66 @@ fn classify(
         scalars,
     )
     .ok()?;
-    if !has_coverage(&data) {
-        return None;
+    if has_coverage(&data) {
+        return stage(data);
     }
+    stage_sections(&data, &night.coverage)
+}
+
+fn stage_sections(data: &events::StagerInputs, coverage: &SignalCoverage) -> Option<Prediction> {
+    // Keep the original time grid. Never run the model across a long sensor gap.
+    let first = coverage.first * EPOCH_MS;
+    let mut supported = vec![false; coverage.slots.len()];
+    for &(time, _, _, valid) in &data.beats {
+        let i = (time.div_euclid(EPOCH_MS) - coverage.first) as usize;
+        if valid == 1.0 && coverage.slots.get(i) == Some(&(BEATS | MOTION | TEMPERATURE)) {
+            supported[i] = true;
+        }
+    }
+    let mut stages = vec![0; supported.len()];
+    let mut indices = (0..supported.len()).filter(|&i| supported[i]).peekable();
+    while let Some(start) = indices.next() {
+        let mut last = start;
+        while let Some(&next) = indices.peek() {
+            if (next - last) as i64 * EPOCH_MS > MAX_SLEEP_SUPPORT_GAP_DS * 100 {
+                break;
+            }
+            last = next;
+            indices.next();
+        }
+        let start_ms = (first + start as i64 * EPOCH_MS).max(data.start_ms);
+        let end_ms = (first + (last + 1) as i64 * EPOCH_MS).min(data.end_ms);
+        if end_ms - start_ms < MIN_DERIVED_BED_DS * 100 {
+            continue;
+        }
+        let window = start_ms..end_ms;
+        let beats: Vec<_> = data.beats.iter().copied().filter(|b| window.contains(&b.0)).collect();
+        let section = events::StagerInputs {
+            start_ms,
+            end_ms,
+            raw_beats: beats.len(),
+            beats,
+            acm: data.acm.iter().copied().filter(|m| window.contains(&m.0)).collect(),
+            temp: data.temp.iter().copied().filter(|t| window.contains(&t.0)).collect(),
+            scalars: data.scalars,
+        };
+        if !has_coverage(&section) {
+            continue;
+        }
+        let Some((at, values)) = stage(section) else { continue };
+        if at != first + start as i64 * EPOCH_MS || values.len() > last + 1 - start {
+            continue;
+        }
+        for (i, code) in (start..=last).zip(values) {
+            if supported[i] {
+                stages[i] = code;
+            }
+        }
+    }
+    stages.iter().any(|&s| s != 0).then_some((first, stages))
+}
+
+fn stage(data: events::StagerInputs) -> Option<Prediction> {
     let (motion_time, motion): (Vec<_>, Vec<_>) = data.acm.into_iter().unzip();
     let (temp_time, temp): (Vec<_>, Vec<_>) = data.temp.into_iter().unzip();
     let (beat_time, beats): (Vec<_>, Vec<_>) = data
@@ -309,7 +368,7 @@ fn classify(
         ibi_timestamps: &beat_time,
         temp_values: &temp,
         temp_timestamps: &temp_time,
-        scalars,
+        scalars: data.scalars,
         bedtime: [data.start_ms, data.end_ms],
     };
     let output = pipeline::stage_night_default(&input, true, true).ok()?;
@@ -402,6 +461,77 @@ mod tests {
         assert!(has_coverage(&data));
         data.temp[1].0 = data.end_ms - EPOCH_MS / 2;
         assert!(!has_coverage(&data));
+    }
+
+    #[test]
+    fn long_sensor_gaps_leave_only_the_unsupported_intervals_empty() {
+        let start = 1_709_330_400;
+        let mut events = vec![(0, 0x42, json!({"unix_time": start}).to_string(), start)];
+        let mut nights = Vec::new();
+        for day in 0..4 {
+            let first = day * 864_000;
+            let captured = start + first / 10 + 14_400;
+            let mut night = Night {
+                start_ds: first,
+                end_ds: first + 144_000,
+                captured_unix: captured,
+                coverage: SignalCoverage::new((captured - 14_400) as f64, captured as f64),
+                ..Default::default()
+            };
+            let mut insert = |ds: i64, tag: u8, value: Value| {
+                night.coverage.record(start as f64 + ds as f64 / 10.0, tag, &value);
+                events.push((ds, tag, value.to_string(), captured));
+            };
+            for epoch in 0..480 {
+                let at = first + epoch * 300;
+                if day != 3 && !(day == 1 && (180..270).contains(&epoch)) {
+                    insert(at, 0x72, json!({"acm_mad":[0.1,0.02,0.1,0.01,0.02,0.01]}));
+                }
+                if day != 2 || (90..390).contains(&epoch) {
+                    insert(at, 0x75, json!({"temps_c":[34.1]}));
+                }
+                for n in 1..=5 {
+                    insert(at + n * 60, 0x60, json!({
+                        "ibi_ms":[990,1010,990,1010,990,1010], "amplitude":[120,120,120,120,120,120]
+                    }));
+                }
+            }
+            nights.push(night);
+        }
+        let clock = RingClock::from_events(&events);
+        let dir = std::env::temp_dir().join(format!("open-oura-gap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("oura.db");
+        let profile = Demographics::default();
+        let run = |nights: &mut [Night]| {
+            let mut reports = HashMap::new();
+            estimate(&db, &events, &clock, &profile, nights, &mut reports);
+            reports
+        };
+        let mut results = run(&mut nights);
+        for _ in 0..2 {
+            if !nights.iter().any(|n| n.staging_issue == Some("pending")) {
+                break;
+            }
+            results = run(&mut nights);
+        }
+        let cached = run(&mut nights);
+        std::fs::remove_file(db.with_added_extension("xgb.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(nights[3].staging_issue, Some("missing_motion"));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results, cached);
+        for (day, night) in nights[..3].iter().enumerate() {
+            let report = &results[&(night.start_ds, night.captured_unix)];
+            let stages = report["stages"].as_array().unwrap();
+            assert_eq!(stages.len(), 480);
+            assert_eq!(report["stages_t0_unix"], (start + day as i64 * 86400) as f64);
+            assert_eq!(report["efficiency_pct"].is_null(), day > 0);
+            for (i, stage) in stages.iter().enumerate() {
+                let missing = day == 1 && (180..270).contains(&i) || day == 2 && !(90..390).contains(&i);
+                assert_eq!(stage == 0, missing, "day {day}, epoch {i}");
+            }
+        }
     }
 
     #[test]

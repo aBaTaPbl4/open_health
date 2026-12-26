@@ -59,6 +59,7 @@ cp "$APPDIR/Info.plist" "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:0 $BUNDLE_ID.ring-refresh" "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:1 $BUNDLE_ID.ring-overnight" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:2 $BUNDLE_ID.ring-continue" "$APP/Info.plist"
 
 echo "==> bundle torch dylibs + model + data"
 mkdir -p "$APP/Frameworks"

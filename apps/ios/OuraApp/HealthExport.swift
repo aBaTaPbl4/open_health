@@ -287,18 +287,32 @@ final class HealthExport: ObservableObject {
     }
 
     static func protectExistingStages(_ summary: Summary, existing: [HKObject]) -> Summary {
-        let staged = Set(existing.compactMap { sample -> Int64? in
-            guard let id = syncID(sample), id.hasPrefix(syncPrefix + "sleep.") else { return nil }
+        var saved: [Int64: [HKCategorySample]] = [:]
+        for case let sample as HKCategorySample in existing {
+            guard let id = syncID(sample), id.hasPrefix(syncPrefix + "sleep.") else { continue }
             let parts = id.split(separator: ".")
-            return parts.count == 5 ? Int64(parts[2]) : nil
-        })
+            guard parts.count == 5, let start = Int64(parts[2]) else { continue }
+            saved[start, default: []].append(sample)
+        }
         var result = summary
         for i in result.nights.indices {
             let night = result.nights[i]
-            if !night.stagingComplete, staged.contains(night.start_ds ?? 0) {
-                result.nights[i].stages = nil
-                result.nights[i].stages_full = nil
+            guard !night.stagingComplete, let intervals = saved[night.start_ds ?? 0],
+                  let (start, end) = nightInterval(night), var stages = night.hypnogram else { continue }
+            let grid = night.stageGrid(duration: end.timeIntervalSince(start))
+            let origin = start.addingTimeInterval(grid.offset)
+            // Partial reports may fill gaps but must never replace a saved stage.
+            for sample in intervals {
+                let first = Int(floor(sample.startDate.timeIntervalSince(origin) / grid.step))
+                let limit = Int(ceil(sample.endDate.timeIntervalSince(origin) / grid.step))
+                if first < 0 || limit > stages.count {
+                    stages = []
+                    break
+                }
+                for j in first..<limit { stages[j] = 0 }
             }
+            if night.stages_full != nil { result.nights[i].stages_full = stages }
+            else { result.nights[i].stages = stages }
         }
         return result
     }
