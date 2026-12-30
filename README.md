@@ -25,7 +25,7 @@ This fork adds local sleep analysis to the standard iPhone build. You can use it
 - **Readiness**. The app shows a daily estimate and its contributing factors. It marks the score as preliminary until it has 14 qualifying nights.
 - **Background sync**. The app requests local times of 00:00, 06:00, 12:00 and 18:00. Extra sync during overnight charging is optional.
 - **Shortcuts**. Use [Sync Ring with a wake alarm](docs/iphone-fork-review.md#sync-after-an-alarm) to request a sync when you stop your alarm.
-- **Ring 4 firmware**. [Choose a target version and check saved events](docs/iphone-fork-review.md#ring-4-firmware-updates) under **Device**. See [tests by firmware version](docs/iphone-fork-review.md#compatibility-evidence-on-30-december-2026). Installation and rollback remain unavailable.
+- **Ring 4 firmware**. [Choose version 2.6.7 or later](docs/iphone-fork-review.md#ring-4-firmware-updates) and [check local package files](docs/iphone-fork-review.md#check-local-firmware-files). See [tests by version](docs/iphone-fork-review.md#compatibility-evidence-on-30-december-2026). Installation and rollback remain unavailable.
 
 iOS decides when background tasks run. The model can miss stages when signals are incomplete.
 These estimates have no clinical validation. The screenshots below show the original Ring 5 app.

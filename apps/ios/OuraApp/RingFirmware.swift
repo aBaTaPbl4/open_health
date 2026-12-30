@@ -33,13 +33,13 @@ struct RingFirmware: Comparable, Hashable, CustomStringConvertible {
 
 struct RingFirmwareCatalog {
     // An ORE_07 owner reported this version in open_health issue 70. Oura omits it from the public list.
-    static let reported = RingFirmware("2.6.7")!
+    static let minimumTarget = RingFirmware("2.6.7")!
 
     let current: RingFirmware
     let hardware: String
     private let key: String
     private let defaults: UserDefaults
-    private(set) var target: RingFirmware
+    private(set) var target: RingFirmware?
     private(set) var previous: Set<RingFirmware>
     var published: [RingFirmware] = []
     var backup: RingFirmware?
@@ -50,7 +50,13 @@ struct RingFirmwareCatalog {
         self.defaults = defaults
         self.current = current
         self.hardware = hardware
-        target = defaults.string(forKey: key + ".target").flatMap(RingFirmware.init) ?? current
+        let saved = defaults.string(forKey: key + ".target").flatMap(RingFirmware.init)
+        if let saved, saved >= Self.minimumTarget {
+            target = saved
+        } else {
+            if saved != nil { defaults.removeObject(forKey: key + ".target") }
+            target = current >= Self.minimumTarget ? current : nil
+        }
         previous = Set((defaults.stringArray(forKey: key + ".history") ?? []).compactMap(RingFirmware.init))
     }
 
@@ -62,14 +68,21 @@ struct RingFirmwareCatalog {
     }
 
     mutating func select(_ version: RingFirmware) {
+        guard version >= Self.minimumTarget else { return }
         target = version
         defaults.set(version.description, forKey: key + ".target")
     }
 
+    mutating func clearTarget() {
+        target = nil
+        defaults.removeObject(forKey: key + ".target")
+    }
+
     var choices: [RingFirmware] {
-        var all = previous.union(published).union([current, target, Self.reported])
+        var all = previous.union(published).union([current, Self.minimumTarget])
+        if let target { all.insert(target) }
         if let backup { all.insert(backup) }
-        return all.sorted(by: >)
+        return all.filter { $0 >= Self.minimumTarget }.sorted(by: >)
     }
 
     func source(for version: RingFirmware) -> String {
@@ -77,7 +90,7 @@ struct RingFirmwareCatalog {
         if previous.contains(version) { return "Recorded for this ring" }
         if version == backup { return "From the selected backup" }
         if published.contains(version) { return "Oura release notes" }
-        if version == Self.reported { return "Reported on ORE_07" }
+        if version == Self.minimumTarget { return "Reported on ORE_07" }
         return "Saved choice"
     }
 }
@@ -134,6 +147,6 @@ final class RingFirmwareChecker: NSObject, URLSessionTaskDelegate {
             }
             return version
         }
-        return Set(versions).sorted(by: >)
+        return Set(versions).filter { $0 >= RingFirmwareCatalog.minimumTarget }.sorted(by: >)
     }
 }

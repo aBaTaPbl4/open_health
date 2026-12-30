@@ -18,16 +18,20 @@ struct RingFirmwareVersions: View {
                 } label: {
                     Label("Choose firmware version", systemImage: "list.bullet")
                 }
-                switch catalog.target.change(from: current) {
-                case .same:
+                if let target = catalog.target, target != current {
+                    if target.change(from: current) == .upgrade {
+                        ObsStat(label: "upgrade target", value: target.description)
+                        Text("Installation is unavailable. The ring may refuse a return to \(current.description).")
+                    } else {
+                        ObsStat(label: "rollback target", value: target.description)
+                        Text("Rollback is unavailable. The ring may reject an older version.")
+                    }
+                } else {
                     ObsStat(label: "last known version", value: current.description)
                     Text("Open Oura cannot install firmware yet. A data backup cannot restore firmware.")
-                case .upgrade:
-                    ObsStat(label: "upgrade target", value: catalog.target.description)
-                    Text("Installation is unavailable. We have no verified package or return path to \(current.description).")
-                case .rollback:
-                    ObsStat(label: "rollback target", value: catalog.target.description)
-                    Text("Rollback is unavailable. We have no verified package or supported way to install this older version.")
+                }
+                if let target = catalog.target {
+                    FirmwareFileCheck(target: target, hardware: hardware).id(target)
                 }
             }
         }
@@ -62,16 +66,23 @@ struct RingFirmwareVersions: View {
     }
 
     private func versionList(_ choices: RingFirmwareCatalog) -> some View {
-        let local = choices.choices.filter { !published.contains($0) || choices.previous.contains($0) || $0 == backup }
-        let other = published.filter { !local.contains($0) }
+        let versions = choices.choices
+        let local = versions.filter { !published.contains($0) || choices.previous.contains($0) || $0 == backup }
+        let other = versions.filter { !local.contains($0) }
         return NavigationStack {
             List {
                 Section {
                     LabeledContent("Ring 4 hardware", value: choices.hardware)
                     LabeledContent("Last known version", value: current.description)
-                    LabeledContent("Target version", value: choices.target.description)
+                    LabeledContent("Target version", value: choices.target?.description ?? "None")
+                    if current < RingFirmwareCatalog.minimumTarget, choices.target != nil {
+                        Button("Clear target") {
+                            catalog?.clearTarget()
+                            showingVersions = false
+                        }
+                    }
                 } footer: {
-                    Text("Selecting a target saves it for this ring on this iPhone. It never starts an installation.")
+                    Text("Choose \(RingFirmwareCatalog.minimumTarget.description) or later. This saves your choice without starting an installation.")
                 }
                 Section {
                     rows(local, choices: choices)
@@ -118,6 +129,65 @@ struct RingFirmwareVersions: View {
                         Image(systemName: "checkmark").accessibilityLabel("Selected")
                     }
                 }
+            }
+        }
+    }
+}
+
+private struct FirmwareFileCheck: View {
+    let target: RingFirmware
+    let hardware: String
+    @State private var picking = false
+    @State private var files: [URL] = []
+    @State private var result: RingFirmwarePackage?
+    @State private var failure: String?
+
+    var body: some View {
+        DisclosureGroup("Check local firmware files") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Choose the JSON manifest and its firmware file for \(target.description). The app only reads the selected files.")
+                Button(files.isEmpty ? "Choose two files" : "Checking files…") {
+                    result = nil
+                    failure = nil
+                    picking = true
+                }
+                .disabled(!files.isEmpty)
+                if let result {
+                    Text("The filename, size and SHA-256 checksum match the manifest.")
+                    ObsStat(label: "manifest version", value: result.declaredVersion ?? "Not listed")
+                    ObsStat(label: "manifest hardware", value: result.declaredHardware ?? "Not listed")
+                    Text("This check cannot verify the publisher, compatibility or permission to install.")
+                        .foregroundStyle(Obs.muted)
+                }
+                if let failure { Text(failure).foregroundStyle(Obs.bad) }
+            }
+            .padding(.top, 8)
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.data], allowsMultipleSelection: true) { selection in
+            switch selection {
+            case .success(let urls):
+                if urls.count == 2 { files = urls }
+                else { failure = RingFirmwarePackage.Failure.files.rawValue }
+            case .failure:
+                failure = "Could not open the files. Select local copies in Files."
+            }
+        }
+        .task(id: files) {
+            guard !files.isEmpty else { return }
+            defer { files = [] }
+            let check = Task.detached(priority: .userInitiated) { [files, target, hardware] in
+                try RingFirmwarePackage.inspect(files: files, target: target, hardware: hardware)
+            }
+            do {
+                result = try await withTaskCancellationHandler {
+                    try await check.value
+                } onCancel: {
+                    check.cancel()
+                }
+            } catch let reason as RingFirmwarePackage.Failure {
+                failure = reason.rawValue
+            } catch {
+                if !Task.isCancelled { failure = "Could not read the files. Choose local copies and try again." }
             }
         }
     }

@@ -72,9 +72,9 @@ final class RingFirmwareTests: XCTestCase {
         catalog.record([])
         catalog.published = [update, intermediate]
         XCTAssertEqual(catalog.choices, [update, intermediate, original])
-        XCTAssertEqual(catalog.target.change(from: original), .same)
+        XCTAssertEqual(catalog.target?.change(from: original), .same)
         catalog.select(intermediate)
-        XCTAssertEqual(catalog.target.change(from: original), .upgrade)
+        XCTAssertEqual(catalog.target?.change(from: original), .upgrade)
 
         var after = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: update, defaults: defaults)
         after.record([update])
@@ -83,7 +83,7 @@ final class RingFirmwareTests: XCTestCase {
         XCTAssertFalse(after.published.contains(original))
         XCTAssertEqual(after.source(for: original), "Recorded for this ring")
         after.select(original)
-        XCTAssertEqual(after.target.change(from: update), .rollback)
+        XCTAssertEqual(after.target?.change(from: update), .rollback)
         let reopened = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: update, defaults: defaults)
         XCTAssertEqual(reopened.target, original)
         for (serial, hardware) in [("S2", "ORE_07"), ("S1", "ORE_06")] {
@@ -95,6 +95,37 @@ final class RingFirmwareTests: XCTestCase {
             XCTAssertEqual(other.source(for: original), "From the selected backup")
             XCTAssertEqual(other.choices.filter { $0 == original }.count, 1)
         }
+    }
+
+    func testTargetFloorAppliesToAllSourcesAndPreservesLegacyDeviceMetadata() throws {
+        let name = "FirmwareTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let old = try XCTUnwrap(RingFirmware("2.6.6"))
+        let first = try XCTUnwrap(RingFirmware("2.6.7"))
+        let newer = try XCTUnwrap(RingFirmware("2.6.10"))
+        let list = heading + [newer, first, old].map { "<p><strong>\($0)</strong></p>" }.joined()
+        XCTAssertEqual(try parse(list), [newer, first])
+        let key = "ring.firmware.ORE_07.S1.target"
+        defaults.set("2.6.2", forKey: key)
+        var choices = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: old, defaults: defaults)
+        choices.record([old, newer])
+        choices.backup = try XCTUnwrap(RingFirmware("2.5.5"))
+        choices.published = [old, first, newer]
+        XCTAssertEqual(choices.current, old)
+        XCTAssertNil(choices.target)
+        XCTAssertNil(defaults.string(forKey: key))
+        XCTAssertEqual(choices.choices, [newer, first])
+        choices.select(first)
+        choices.select(old)
+        XCTAssertEqual(choices.target, first)
+        XCTAssertEqual(defaults.string(forKey: key), "2.6.7")
+        choices.clearTarget()
+        XCTAssertNil(choices.target)
+        defaults.set(old.description, forKey: key)
+        let reopened = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: newer, defaults: defaults)
+        XCTAssertEqual(reopened.target, newer)
+        XCTAssertEqual(reopened.choices, [newer, first])
     }
 
     func testReadsOnlyThisRingsValidBootVersions() throws {

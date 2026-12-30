@@ -78,6 +78,7 @@ targets:
       - path: BackgroundRingSync.swift
       - path: RingFirmware.swift
       - path: RingFirmwareVersions.swift
+      - path: RingFirmwarePackage.swift
       - path: RingFirmwareBackup.swift
       - path: Components.swift
       - path: Reports.swift

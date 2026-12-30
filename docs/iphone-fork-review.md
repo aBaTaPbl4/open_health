@@ -16,6 +16,7 @@ flowchart LR
     E --> I[Choose a target version]
     B --> I
     I --> J[Save the choice on this iPhone]
+    J --> K[Check local firmware files]
     B --> F[Save a checked backup]
     F --> G[Sync after a firmware change]
     G --> H[Compare saved events with the local database]
@@ -24,7 +25,7 @@ flowchart LR
 1. Complete a sync after you install this app version.
 2. Under **Device**, select **Check Ring 4 firmware** to load public releases.
 3. Select **Choose firmware version**. Check the hardware revision and the last known version.
-4. Select a version to save it as the target. Select the last known version to cancel a planned change.
+4. Choose version 2.6.7 or later. To cancel, select the last known version or use **Clear target**.
 5. Before any update, sync again and select **Save a checked backup** under **Ring history**.
 6. Choose **On My iPhone** in Files to keep the copy local.
 7. After a firmware change, sync again. Select **Compare with a backup** and choose the previous file.
@@ -37,6 +38,8 @@ The app reads the Ring 4 section only. If the page format changes, the check can
 The public list cannot confirm that a specific ring can receive an update.
 
 The app saves the target and observed versions separately for each serial number and hardware revision.
+The minimum target is 2.6.7 for public releases, ring records, backup versions and saved choices.
+The app discards an older target. It can still display older versions as historical facts.
 It reads previous versions from local ring startup records and can show a version from a checked backup.
 The last known version can be old if the ring did not answer the latest firmware request.
 The target stays available offline. A target selection never downloads a package or sends a command to the ring.
@@ -44,6 +47,8 @@ The target stays available offline. A target selection never downloads a package
 **Returning to 2.6.7.** An [ORE_07 owner](https://github.com/Th0rgal/open_health/issues/70) reported this version. The public release list omits it.
 The app includes 2.6.7 as a reported version even without local history.
 An older target means a requested rollback. We found no verified 2.6.7 package or documented rollback procedure for Ring 4.
+[Ringverse](https://github.com/ringverse/protocol/blob/main/oura/BLE.md#L758) documents a possible refusal to install an older version.
+This does not establish whether a specific ring accepts a return from 2.14.0 to 2.6.7.
 If you must keep access to 2.6.7, keep it installed. A data backup cannot restore firmware.
 
 The copy contains private data from the local database. The app checks SQLite integrity, the serial number and the firmware version.
@@ -53,6 +58,29 @@ The app removes the temporary copy when you close Files. If the app stops early,
 Both history actions work without a release check. The comparison reads both files without restoring or changing either database.
 It matches each saved event by serial number, tag, ring timestamp and raw data. New records cannot hide missing records.
 The result covers local ring events only. It cannot confirm pairing, unsynced data or Apple Health writes.
+
+### Check local firmware files
+
+```mermaid
+flowchart LR
+    A[Select two local files] --> B[Read the JSON manifest]
+    B --> C[Check any declared version and hardware]
+    C --> D[Compare filename, size and SHA-256]
+    D --> E[Show the result without sending data to the ring]
+```
+
+1. If you have a firmware file and its JSON manifest, select the matching target.
+2. Expand **Check local firmware files**. Select **Choose two files**.
+3. In Files, select the manifest and its original firmware file together.
+
+The [project manifest format](../tools/oura_firmware_download.py#L10) lists the filename, size in bytes and SHA-256 checksum.
+The app requires all three fields. It ignores download links and never requests credentials.
+It rejects a conflicting version, hardware ID or package type when the manifest includes those fields.
+The app never infers a version from a filename. It displays **Not listed** for missing version or hardware fields.
+
+Matching files only establish that the package agrees with the manifest.
+This does not verify the publisher, a manufacturer signature, compatibility or the right to install an older version.
+Changing the target clears the result. The app does not import, store or install the package.
 
 ### Compatibility evidence on 30 December 2026
 
@@ -185,7 +213,10 @@ See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833
 - The test ring returns a late sleep event after it reports zero remaining bytes. The local store retains the event.
 - The firmware tests reject other ring models, unexpected responses, invalid versions and backups without matching records.
 - The version tests isolate choices by serial number and hardware revision. They ignore invalid boot records and records from other rings.
-- A simulator loaded 31 public Ring 4 releases. We selected 2.14.0 and then 2.6.7 as targets for a simulated ring on 2.12.3.
+- The live check on 30 December 2026 returned 17 public versions above the minimum. The reported 2.6.7 version made 18 choices.
+- The package tests use synthetic files. They cover missing fields, wrong hardware, wrong versions, changed file size and checksum mismatches.
+- On the simulator, we selected 2.14.0 and then 2.6.7 for a test ring on 2.12.3.
+- We selected two synthetic files in Files. The app confirmed that the filename, size and SHA-256 checksum matched the manifest.
 - After an app restart, the target remained 2.6.7. The local device record still showed 2.12.3. This test transferred no firmware.
 - On 30 December 2026, an iPhone simulator read 2.14.0 from Oura. We cancelled one export and saved another in Files.
 - SQLite reported no errors in the saved copy. It contained both synthetic events and the original 2.6.7 version.
