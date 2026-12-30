@@ -206,7 +206,7 @@ struct AllDaysView: View {
 // over BLE, drain history into the writable DB. BLE only works on a physical device.
 struct SyncView: View {
     @ObservedObject var ring: RingSync
-    let onSynced: (SyncReport) -> Void
+    let onSynced: (DeviceSyncReport) -> Void
     let onReset: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var key = Keychain.loadKey() ?? ""
@@ -955,11 +955,8 @@ struct RootView: View {
         load(force: true, clearCurrent: false)
     }
 
-    /// New ring events invalidate every derived view. In particular this reruns AAD
-    /// after the database transaction has completed, so newly accumulated movement
-    /// cannot leave yesterday's activity sessions cached on screen.
-    private func refreshAfterSync(_ report: SyncReport) {
-        guard report.inserted > 0 else { return }
+    private func refreshAfterSync(_ result: DeviceSyncReport) {
+        guard result.needsSummaryRefresh(s?.device) else { return }
         load(force: true, clearCurrent: false)
     }
 
@@ -1369,7 +1366,7 @@ private struct RingFirmwareView: View {
             let history = FirmwareHistoryReview(canCheckHistory: canCheckHistory, comparison: comparison,
                                                 comparisonError: comparisonError)
             RingFirmwareVersions(serial: serial, hardware: hardware, current: current, published: releases,
-                                 battery: battery, history: history)
+                                 battery: battery, history: history, lastSuccessfulSyncAt: ring.lastSuccessfulSyncAt)
                 .disabled(checking || preparing || selectedBackup != nil)
             ObsRule()
             Text("Ring history").font(Obs.prose(15, .medium))

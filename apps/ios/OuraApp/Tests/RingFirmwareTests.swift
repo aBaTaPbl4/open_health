@@ -128,6 +128,84 @@ final class RingFirmwareTests: XCTestCase {
         XCTAssertEqual(reopened.choices, [newer, first])
     }
 
+    private func deviceSync(_ serial: String, _ hardware: String?, _ firmware: String?) -> DeviceSyncReport {
+        let report = SyncReport(serial: serial, eventsSynced: 0, inserted: 0, nextCursor: 42)
+        return DeviceSyncReport(report: report, hardwareId: hardware, firmware: firmware)
+    }
+
+    func testDeviceChangesRefreshTheSummaryWithoutNewEvents() {
+        let current = Device(serial: "S1", firmware: "2.6.7", hardware_id: "ORE_07")
+        XCTAssertTrue(deviceSync("S1", "ORE_07", "2.14.0").needsSummaryRefresh(current))
+        XCTAssertTrue(deviceSync("S1", "ORE_06", nil).needsSummaryRefresh(current))
+        XCTAssertTrue(deviceSync("S2", "ORE_07", "2.6.7").needsSummaryRefresh(current))
+        XCTAssertFalse(deviceSync("S1", "ORE_07", "2.6.7").needsSummaryRefresh(current))
+        XCTAssertFalse(deviceSync("S1", nil, nil).needsSummaryRefresh(current))
+        XCTAssertFalse(deviceSync("unknown", nil, nil).needsSummaryRefresh(current))
+        var result = deviceSync("S1", nil, nil)
+        result.report.inserted = 1
+        XCTAssertTrue(result.needsSummaryRefresh(current))
+    }
+
+    func testDirectReadingsKeepOnlyTheLastChangeAcrossSyncs() throws {
+        let name = "FirmwareTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        func read() -> RingFirmwareReadings {
+            RingFirmwareReadings(serial: "S1", hardware: "ORE_07", defaults: defaults)
+        }
+        let original = try XCTUnwrap(RingFirmware("2.6.7"))
+        let latest = try XCTUnwrap(RingFirmware("2.14.0"))
+        let start = Date(timeIntervalSince1970: 1_798_600_000.123456)
+        XCTAssertFalse(read().confirmed(original, at: start))
+        for (index, version) in [original, original, latest, latest].enumerated() {
+            let date = start.addingTimeInterval(Double(index))
+            let result = deviceSync("S1", "ORE_07", version.description)
+            let decoded = try FfiConverterTypeDeviceSyncReport_lift(FfiConverterTypeDeviceSyncReport_lower(result))
+            XCTAssertEqual(decoded, result)
+            RingFirmwareReadings.record(decoded, at: date, defaults: defaults)
+            XCTAssertTrue(read().confirmed(version, at: date))
+        }
+        let changed = read()
+        XCTAssertEqual(changed.previous?.version, original)
+        XCTAssertEqual(changed.previous?.last, start.addingTimeInterval(1))
+        XCTAssertEqual(changed.latest?.first, start.addingTimeInterval(2))
+        XCTAssertEqual(changed.latest?.last, start.addingTimeInterval(3))
+        XCTAssertFalse(changed.confirmed(original, at: changed.latest?.last))
+        let after = start.addingTimeInterval(4)
+        RingFirmwareReadings.record(deviceSync("S1", "ORE_07", "2.6.7"), at: after, defaults: defaults)
+        XCTAssertEqual(read().previous?.version, latest)
+        XCTAssertEqual(read().latest?.first, after)
+        RingFirmwareReadings.clear(defaults: defaults)
+        XCTAssertNil(read().latest)
+        XCTAssertNil(read().previous)
+    }
+
+    func testMissingMetadataCannotConfirmCachedVersionOrJoinTwoRings() throws {
+        let name = "FirmwareTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let version = try XCTUnwrap(RingFirmware("2.6.7"))
+        let first = Date(timeIntervalSince1970: 1_798_600_000)
+        let later = first.addingTimeInterval(60)
+        RingFirmwareReadings.record(deviceSync("S1", "ORE_07", "2.6.7"), at: first, defaults: defaults)
+        for result in [
+            deviceSync("S1", nil, "2.14.0"), deviceSync("S1", "ORE_07", nil),
+            deviceSync("S1", "ORE_07", "invalid"), deviceSync("unknown", "ORE_07", "2.14.0"),
+            deviceSync("S1", "ORE_06", "2.14.0"), deviceSync("S2", "ORE_07", "2.14.0"),
+            deviceSync("S1", "COR_05", "2.14.0")
+        ] {
+            RingFirmwareReadings.record(result, at: later, defaults: defaults)
+        }
+        let readings = RingFirmwareReadings(serial: "S1", hardware: "ORE_07", defaults: defaults)
+        XCTAssertFalse(readings.confirmed(version, at: later))
+        XCTAssertFalse(readings.confirmed(version, at: nil))
+        XCTAssertEqual(readings.latest?.last, first)
+        XCTAssertNil(readings.previous)
+        XCTAssertNil(RingFirmwareReadings(serial: "unknown", hardware: "ORE_07", defaults: defaults).latest)
+        XCTAssertNil(RingFirmwareReadings(serial: "S1", hardware: "COR_05", defaults: defaults).latest)
+        XCTAssertEqual(RingFirmwareReadings(serial: "S2", hardware: "ORE_07", defaults: defaults).latest?.last, later)
+    }
+
     func testReadsOnlyThisRingsValidBootVersions() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

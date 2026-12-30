@@ -141,6 +141,7 @@ which is why Oura's own app has no per-night HRV trend either.
 ### Ring 4 firmware on iPhone
 
 The [iPhone firmware screen](iphone-fork-review.md#ring-4-firmware-updates) offers target versions from 2.6.7 onward.
+The [direct readings](iphone-fork-review.md#direct-readings) distinguish a fresh ring reply from a saved version.
 The iPhone saves the target for each ring. Only a manual check contacts Oura support.
 The app can compare a local package with its manifest. This check cannot prove the origin of either file.
 The app cannot verify update eligibility, install firmware or restore a previous version.

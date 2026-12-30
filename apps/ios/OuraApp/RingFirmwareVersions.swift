@@ -7,14 +7,24 @@ struct RingFirmwareVersions: View {
     let published: [RingFirmware]
     let battery: Int?
     let history: FirmwareHistoryReview
+    let lastSuccessfulSyncAt: Date?
     private var backup: RingFirmware? { history.comparison?.backupVersion }
     @State private var catalog: RingFirmwareCatalog?
+    @State private var readings: RingFirmwareReadings?
     @State private var showingVersions = false
     @State private var historyFailed = false
+
+    private var versionStatus: String {
+        if history.canCheckHistory, readings?.confirmed(current, at: lastSuccessfulSyncAt) == true {
+            return "The last sync read \(current.description) directly from this ring."
+        }
+        return "Showing a saved version. Sync again to confirm it with the ring."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let catalog {
+                Text(versionStatus).foregroundStyle(Obs.muted)
                 Button {
                     showingVersions = true
                 } label: {
@@ -33,14 +43,17 @@ struct RingFirmwareVersions: View {
                     Text("Open Oura cannot install firmware yet. A data backup cannot restore firmware.")
                 }
                 if let target = catalog.target {
-                    FirmwareChecks(current: current, target: target, hardware: hardware, battery: battery, history: history)
+                    FirmwareChecks(current: current, target: target, hardware: hardware, battery: battery,
+                                   history: history, versionStatus: versionStatus)
                         .id(target)
                 }
             }
         }
-        .onAppear {
+        .onChange(of: lastSuccessfulSyncAt, initial: true) { _, _ in
+            let observed = RingFirmwareReadings(serial: serial, hardware: hardware, defaults: .standard)
+            readings = observed
             var choices = RingFirmwareCatalog(serial: serial, hardware: hardware, current: current, defaults: .standard)
-            choices.record([])
+            choices.record(Set([observed.previous?.version, observed.latest?.version].compactMap { $0 }))
             choices.published = published
             choices.backup = backup
             catalog = choices
@@ -86,6 +99,19 @@ struct RingFirmwareVersions: View {
                     }
                 } footer: {
                     Text("Choose \(RingFirmwareCatalog.minimumTarget.description) or later. This saves your choice without starting an installation.")
+                }
+                if let latest = readings?.latest {
+                    Section {
+                        if let previous = readings?.previous {
+                            LabeledContent("Last sync with \(previous.version.description)", value: previous.last.formatted())
+                            LabeledContent("First sync with \(latest.version.description) after change", value: latest.first.formatted())
+                        }
+                        LabeledContent("Last sync with \(latest.version.description)", value: latest.last.formatted())
+                    } header: {
+                        Text("Direct readings")
+                    } footer: {
+                        Text("These dates show when each sync finished. The ring may have used other versions between syncs.")
+                    }
                 }
                 Section {
                     rows(local, choices: choices)
@@ -164,6 +190,7 @@ private struct FirmwareChecks: View {
     let hardware: String
     let battery: Int?
     let history: FirmwareHistoryReview
+    let versionStatus: String
     @State private var reviewing = false
     @State private var picking = false
     @State private var files: [URL] = []
@@ -176,6 +203,7 @@ private struct FirmwareChecks: View {
                 Section("Ring 4") {
                     LabeledContent("Hardware", value: hardware)
                     LabeledContent("Last known version", value: current.description)
+                    Text(versionStatus)
                     LabeledContent("Target version", value: target.description)
                     if let battery {
                         LabeledContent("Last known charge", value: "\(battery)%")

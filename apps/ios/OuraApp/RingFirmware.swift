@@ -95,6 +95,56 @@ struct RingFirmwareCatalog {
     }
 }
 
+struct RingFirmwareReadings {
+    struct Reading {
+        let version: RingFirmware
+        let first: Date
+        let last: Date
+    }
+
+    private static let key = "ring.firmware.readings"
+    let latest: Reading?
+    let previous: Reading?
+
+    init(serial: String, hardware: String, defaults: UserDefaults) {
+        let records = defaults.dictionary(forKey: Self.key)?[hardware + "." + serial] as? [[String: Any]]
+        func reading(_ values: [String: Any]?) -> Reading? {
+            guard let values, let text = values["version"] as? String, let version = RingFirmware(text),
+                  let first = values["first"] as? Double, let last = values["last"] as? Double else { return nil }
+            return Reading(version: version, first: Date(timeIntervalSince1970: first), last: Date(timeIntervalSince1970: last))
+        }
+        latest = reading(records?.first)
+        previous = reading(records?.dropFirst().first)
+    }
+
+    func confirmed(_ version: RingFirmware, at sync: Date?) -> Bool {
+        guard let latest, let sync else { return false }
+        return latest.version == version && latest.last.timeIntervalSince1970 == sync.timeIntervalSince1970
+    }
+
+    static func record(_ result: DeviceSyncReport, at date: Date, defaults: UserDefaults) {
+        let serial = result.report.serial
+        guard !serial.isEmpty, serial != "unknown", let hardware = result.hardwareId,
+              RingFirmware.isRing4(hardware), let version = result.firmware.flatMap(RingFirmware.init) else { return }
+        let device = hardware + "." + serial
+        var all = defaults.dictionary(forKey: key) ?? [:]
+        var records = all[device] as? [[String: Any]] ?? []
+        let timestamp = date.timeIntervalSince1970
+        if records.first?["version"] as? String == version.description {
+            records[0]["last"] = timestamp
+        } else {
+            if records.count == 2 { records.removeLast() }
+            records.insert(["version": version.description, "first": timestamp, "last": timestamp], at: 0)
+        }
+        all[device] = records
+        defaults.set(all, forKey: key)
+    }
+
+    static func clear(defaults: UserDefaults) {
+        defaults.removeObject(forKey: key)
+    }
+}
+
 final class RingFirmwareChecker: NSObject, URLSessionTaskDelegate {
     static let page = URL(string: "https://support.ouraring.com/hc/en-us/articles/34036777934227-Oura-Device-Firmware-Versions")!
 

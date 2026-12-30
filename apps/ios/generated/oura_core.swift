@@ -861,6 +861,83 @@ public func FfiConverterTypeRingSession_lower(_ value: RingSession) -> UnsafeMut
 
 
 /**
+ * Only this sync can provide the device fields. The store can retain earlier values.
+ */
+public struct DeviceSyncReport {
+    public var report: SyncReport
+    public var hardwareId: String?
+    public var firmware: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(report: SyncReport, hardwareId: String?, firmware: String?) {
+        self.report = report
+        self.hardwareId = hardwareId
+        self.firmware = firmware
+    }
+}
+
+
+
+extension DeviceSyncReport: Equatable, Hashable {
+    public static func ==(lhs: DeviceSyncReport, rhs: DeviceSyncReport) -> Bool {
+        if lhs.report != rhs.report {
+            return false
+        }
+        if lhs.hardwareId != rhs.hardwareId {
+            return false
+        }
+        if lhs.firmware != rhs.firmware {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(report)
+        hasher.combine(hardwareId)
+        hasher.combine(firmware)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeviceSyncReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceSyncReport {
+        return
+            try DeviceSyncReport(
+                report: FfiConverterTypeSyncReport.read(from: &buf),
+                hardwareId: FfiConverterOptionString.read(from: &buf),
+                firmware: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeviceSyncReport, into buf: inout [UInt8]) {
+        FfiConverterTypeSyncReport.write(value.report, into: &buf)
+        FfiConverterOptionString.write(value.hardwareId, into: &buf)
+        FfiConverterOptionString.write(value.firmware, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceSyncReport_lift(_ buf: RustBuffer) throws -> DeviceSyncReport {
+    return try FfiConverterTypeDeviceSyncReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceSyncReport_lower(_ value: DeviceSyncReport) -> RustBuffer {
+    return FfiConverterTypeDeviceSyncReport.lower(value)
+}
+
+
+/**
  * What a successful [`RingSession::pair`] installed.
  *
  * `key_hex` is the ONLY copy of the ring's auth key: the ring stores it but never
@@ -1609,6 +1686,20 @@ public func summaryJson(dbPath: String, tzOffset: Int64) -> String {
     )
 })
 }
+public func syncWithDevice(session: RingSession, dbPath: String, keyHex: String, progress: SyncProgressListener)async throws  -> DeviceSyncReport {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_oura_core_fn_func_sync_with_device(FfiConverterTypeRingSession.lower(session),FfiConverterString.lower(dbPath),FfiConverterString.lower(keyHex),FfiConverterCallbackInterfaceSyncProgressListener.lower(progress)
+                )
+            },
+            pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_oura_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_oura_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeDeviceSyncReport.lift,
+            errorHandler: FfiConverterTypeSyncError.lift
+        )
+}
 
 private enum InitializationResult {
     case ok
@@ -1656,6 +1747,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_func_summary_json() != 40477) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_func_sync_with_device() != 15635) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {

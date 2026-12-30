@@ -387,6 +387,11 @@ double uniffi_oura_core_fn_func_rmssd(RustBuffer ibi_ms, RustCallStatus *_Nonnul
 RustBuffer uniffi_oura_core_fn_func_summary_json(RustBuffer db_path, int64_t tz_offset, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_SYNC_WITH_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_SYNC_WITH_DEVICE
+uint64_t uniffi_oura_core_fn_func_sync_with_device(void*_Nonnull session, RustBuffer db_path, RustBuffer key_hex, uint64_t progress
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_OURA_CORE_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_OURA_CORE_RUSTBUFFER_ALLOC
 RustBuffer ffi_oura_core_rustbuffer_alloc(uint64_t size, RustCallStatus *_Nonnull out_status
@@ -731,6 +736,12 @@ uint16_t uniffi_oura_core_checksum_func_rmssd(void
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_SUMMARY_JSON
 uint16_t uniffi_oura_core_checksum_func_summary_json(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_SYNC_WITH_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_SYNC_WITH_DEVICE
+uint16_t uniffi_oura_core_checksum_func_sync_with_device(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_CANCEL

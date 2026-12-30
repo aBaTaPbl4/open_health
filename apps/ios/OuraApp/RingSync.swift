@@ -322,6 +322,17 @@ final class SyncProgressBridge: SyncProgressListener, @unchecked Sendable {
     }
 }
 
+extension DeviceSyncReport {
+    func needsSummaryRefresh(_ device: Device?) -> Bool {
+        if report.inserted > 0 { return true }
+        guard !report.serial.isEmpty, report.serial != "unknown" else { return false }
+        if report.serial != device?.serial { return true }
+        if let hardwareId, hardwareId != device?.hardware_id { return true }
+        if let firmware, firmware != device?.firmware { return true }
+        return false
+    }
+}
+
 /// Orchestrates a sync and exposes progress to the UI.
 @MainActor
 final class RingSync: ObservableObject {
@@ -432,7 +443,7 @@ final class RingSync: ObservableObject {
     /// when the last sync was interrupted mid-drain, the checkpointed cursor means
     /// data is sitting half-transferred on the ring, so resume eagerly with the
     /// retry loop instead of silently giving up.
-    func syncAutomaticallyIfNeeded() async -> SyncReport? {
+    func syncAutomaticallyIfNeeded() async -> DeviceSyncReport? {
         guard WorkCoordinator.shared.available else { return nil }
         let scheduled = BackgroundRingSync.shared.due
         BackgroundRingSync.shared.prepare()
@@ -456,6 +467,7 @@ final class RingSync: ObservableObject {
             try DB.resetWritableStore()
             lastReport = nil; lastSuccessfulSyncAt = nil
             UserDefaults.standard.removeObject(forKey: Self.lastSuccessfulSyncKey)
+            RingFirmwareReadings.clear(defaults: .standard)
             clearIncompleteSync()
             SummaryCache.clear()
             #if TORCH
@@ -676,7 +688,7 @@ final class RingSync: ObservableObject {
     }
 
     @discardableResult
-    func run(keyHex: String, source: Source) async -> SyncReport? {
+    func run(keyHex: String, source: Source) async -> DeviceSyncReport? {
         guard !busy else { return nil }
         let background = source.backgroundConnection
         connectionInterrupted = false
@@ -714,7 +726,7 @@ final class RingSync: ObservableObject {
         return report
     }
 
-    private func transfer(key: String, source: Source) async -> SyncReport? {
+    private func transfer(key: String, source: Source) async -> DeviceSyncReport? {
         let background = source.backgroundConnection
         guard !paused, !Task.isCancelled, background || WorkCoordinator.shared.available else { return nil }
         markedIncompleteThisRun = false
@@ -824,17 +836,19 @@ final class RingSync: ObservableObject {
                     }
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
-                let report = try await withTaskCancellationHandler {
-                    try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
+                let result = try await withTaskCancellationHandler {
+                    try await syncWithDevice(session: s, dbPath: DB.url.path, keyHex: key, progress: progress)
                 } onCancel: {
                     if background { t.abort() }
                 }
+                let report = result.report
                 if source == .manual { saveManualKey(key) }
                 rememberSerial(report.serial)
                 rememberPeripheral(t.connectedPeripheralID)
 
                 lastReport = report
                 let completedAt = Date()
+                RingFirmwareReadings.record(result, at: completedAt, defaults: .standard)
                 lastSuccessfulSyncAt = completedAt
                 UserDefaults.standard.set(completedAt.timeIntervalSince1970,
                                           forKey: Self.lastSuccessfulSyncKey)
@@ -843,7 +857,7 @@ final class RingSync: ObservableObject {
                 if !background { BackgroundRingSync.shared.prepare() }
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
                 status = "Sync complete."
-                return report
+                return result
             } catch {
                 // the Rust layer packs the diagnostic detail (auth state, missing
                 // summary, cursor) into this message — log it verbatim.

@@ -41,7 +41,7 @@ The app saves the target and observed versions separately for each serial number
 The minimum target is 2.6.7 for public releases, ring records, backup versions and saved choices.
 The app discards an older target. It can still display older versions as historical facts.
 It reads previous versions from local ring startup records and can show a version from a checked backup.
-The last known version can be old if the ring did not answer the latest firmware request.
+The [direct readings](#direct-readings) show whether the ring confirmed the version during the last sync.
 The target stays available offline. A target selection never downloads a package or sends a command to the ring.
 
 **Returning to 2.6.7.** An [ORE_07 owner](https://github.com/Th0rgal/open_health/issues/70) reported this version. The public release list omits it.
@@ -58,6 +58,29 @@ The app removes the temporary copy when you close Files. If the app stops early,
 Both history actions work without a release check. The comparison reads both files without restoring or changing either database.
 It matches each saved event by serial number, tag, ring timestamp and raw data. New records cannot hide missing records.
 The result covers local ring events only. It cannot confirm pairing, unsynced data or Apple Health writes.
+
+### Direct readings
+
+```mermaid
+flowchart TD
+    A[Sync finishes] --> B{Serial, hardware and version from this sync?}
+    B -->|Yes| C[Save the observation for this ring]
+    B -->|No| D[Keep previous readings]
+    C --> E{Did the version change?}
+    E -->|Yes| F[Keep the last two versions and their sync dates]
+    E -->|No| G[Update the last sync date for this version]
+```
+
+Under **Device**, check the message above **Choose firmware version**.
+The [device store](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/crates/oura-store/src/storage.rs) keeps the last known version if the ring does not reply.
+The app only confirms a version when the last complete sync returned matching details for this ring.
+If the app shows a saved version, sync again. No extra Bluetooth request is necessary.
+
+Select **Choose firmware version** to see **Direct readings** after the first complete reading.
+The app saves the last two observed versions per ring and hardware revision in local preferences.
+The dates show when each sync finished. They do not identify the installation time.
+The app can miss an intermediate version between syncs. Observations cannot prove that the ring accepts a direct update or rollback.
+Resetting the local database clears these dated readings. Choosing a target or running a simulation never adds a reading.
 
 ### Check local firmware files
 
@@ -141,10 +164,18 @@ Oura lists 2.14.0 for Ring 4, dated 18 December 2026.
 Our synthetic Bluetooth test reads 2.6.7 and 2.14.0 in sequence. The local sync position stays the same.
 No test above demonstrates an upgrade from 2.6.7 to 2.14.0 with the original pairing and all Apple Health records intact.
 
+Additional owner reports have limits.
+
+- [One owner](https://www.reddit.com/r/ouraring/comments/1oqbfxc/new_firmware_289/) reported 2.8.9, 2.9.0 and 2.9.2 in sequence. The public list omits 2.9.0.
+- [Another owner](https://www.reddit.com/r/ouraring/comments/1ys7oqv/battery_drain/) reported 2.14.0 without a previous version.
+- [Oura Social Care](https://www.reddit.com/r/ouraring/comments/1n0yl2o/comment/nausgar/) recommended technical support when a user asked about rollback. The reply gave no rollback steps.
+
 ### Before we enable installation
 
 [Oura documents its own update process](https://support.ouraring.com/hc/en-us/articles/21731516766099-Enable-Automatic-Firmware-Updates).
 The [public API](https://support.ouraring.com/hc/en-us/articles/4415266939155-The-Oura-API) covers access to ring data.
+Oura manages a stable firmware version for each [Research App study](https://resources.ouraring.com/hubfs/OURA%20Resource%20Hub/OURA%20Resource%20Hub%20-%20Documents/FINAL_%20Oura%20Science%20Year%20in%20Review%2012.16.2026.pdf?hsLang=en#page=42).
+This service does not document a way for owners to download a specific version.
 We found no public manufacturer packages for 2.6.7, 2.9.2 or 2.14.0 in the sources above.
 The [upstream research](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/docs/firmware-update.md) does not establish a tested installation and recovery path for this ring.
 
@@ -252,6 +283,9 @@ See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833
 - A second test removes five minutes of motion readings. The corresponding 300 seconds stay empty in the exported stages.
 - The test ring returns a late sleep event after it reports zero remaining bytes. The local store retains the event.
 - The firmware tests reject other ring models, unexpected responses, invalid versions and backups without matching records.
+- Direct reading tests cover missing replies, different rings, repeated versions and a return to a previous version.
+- The manual sync test checks that new device details refresh the summary even when the ring sends no new events.
+- An iPhone UI test used synthetic sync reports for 2.6.7 and 2.14.0. It verified the saved version warning after a later sync timestamp.
 - The version tests isolate choices by serial number and hardware revision. They ignore invalid boot records and records from other rings.
 - The live check on 30 December 2026 returned 17 public versions above the minimum. The reported 2.6.7 version made 18 choices.
 - The package tests use synthetic files. They cover missing fields, wrong hardware, wrong versions, changed file size and checksum mismatches.

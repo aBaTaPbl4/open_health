@@ -295,6 +295,14 @@ pub struct SyncReport {
     pub next_cursor: u32,
 }
 
+/// Only this sync can provide the device fields. The store can retain earlier values.
+#[derive(uniffi::Record)]
+pub struct DeviceSyncReport {
+    pub report: SyncReport,
+    pub hardware_id: Option<String>,
+    pub firmware: Option<String>,
+}
+
 /// What a successful [`RingSession::pair`] installed.
 ///
 /// `key_hex` is the ONLY copy of the ring's auth key: the ring stores it but never
@@ -532,6 +540,16 @@ fn is_rejected_history_cursor(error: &str) -> bool {
 }
 
 #[uniffi::export(async_runtime = "tokio")]
+pub async fn sync_with_device(
+    session: Arc<RingSession>,
+    db_path: String,
+    key_hex: String,
+    progress: Box<dyn SyncProgressListener>,
+) -> Result<DeviceSyncReport, SyncError> {
+    session.sync_report(db_path, key_hex, progress).await
+}
+
+#[uniffi::export(async_runtime = "tokio")]
 impl RingSession {
     #[uniffi::constructor]
     pub fn new(writer: Box<dyn BleWriter>) -> Arc<Self> {
@@ -566,16 +584,9 @@ impl RingSession {
         key_hex: String,
         progress: Box<dyn SyncProgressListener>,
     ) -> Result<SyncReport, SyncError> {
-        let mut stop = self.stop.subscribe();
-        if let Some(reason) = stop.borrow().clone() {
-            return Err(SyncError::Interrupted { reason });
-        }
-        tokio::select! {
-            biased;
-            _ = stop.changed() => Err(SyncError::Interrupted {
-                reason: stop.borrow().clone().unwrap_or_else(|| "cancelled".into()) }),
-            result = self.sync_inner(db_path, key_hex, progress) => result,
-        }
+        self.sync_report(db_path, key_hex, progress)
+            .await
+            .map(|result| result.report)
     }
 
     /// Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
@@ -721,12 +732,30 @@ impl RingSession {
         })
     }
 
+    async fn sync_report(
+        &self,
+        db_path: String,
+        key_hex: String,
+        progress: Box<dyn SyncProgressListener>,
+    ) -> Result<DeviceSyncReport, SyncError> {
+        let mut stop = self.stop.subscribe();
+        if let Some(reason) = stop.borrow().clone() {
+            return Err(SyncError::Interrupted { reason });
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(SyncError::Interrupted {
+                reason: stop.borrow().clone().unwrap_or_else(|| "cancelled".into()) }),
+            result = self.sync_inner(db_path, key_hex, progress) => result,
+        }
+    }
+
     async fn sync_inner(
         &self,
         db_path: String,
         key_hex: String,
         progress: Box<dyn SyncProgressListener>,
-    ) -> Result<SyncReport, SyncError> {
+    ) -> Result<DeviceSyncReport, SyncError> {
         let fail = |e: String| SyncError::Failed(e);
         let key =
             parse_key(&key_hex).ok_or_else(|| fail("auth key must be 32 hex chars".into()))?;
@@ -850,11 +879,15 @@ impl RingSession {
                 progress.on_progress(format!("phone anchor not saved: {error}"), 0, 0);
             }
         }
-        Ok(SyncReport {
-            serial,
-            events_synced: outcome.events_synced,
-            inserted: inserted.into_inner(),
-            next_cursor: outcome.next_cursor,
+        Ok(DeviceSyncReport {
+            report: SyncReport {
+                serial,
+                events_synced: outcome.events_synced,
+                inserted: inserted.into_inner(),
+                next_cursor: outcome.next_cursor,
+            },
+            hardware_id,
+            firmware: info.map(|device| device.firmware_version),
         })
     }
 }
@@ -945,6 +978,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(matches!(result, Err(SyncError::Interrupted { reason }) if reason == "background"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_device_sync_does_not_report_a_version() {
+        let session = RingSession::new(Box::new(SilentWriter));
+        session.cancel("background".into());
+        let result = sync_with_device(
+            session,
+            "unused.db".into(),
+            String::new(),
+            Box::new(IgnoreProgress),
+        )
+        .await;
         assert!(matches!(result, Err(SyncError::Interrupted { reason }) if reason == "background"));
     }
 
@@ -1202,6 +1249,10 @@ mod raw_event_tests {
             assert_eq!(store.cursor("S1").unwrap(), 42);
         }
         assert_eq!(ring.reads.load(Ordering::SeqCst), 2);
+        store.upsert_device("S1", None, None).unwrap();
+        let cached = store.device_info().unwrap().unwrap();
+        assert_eq!(cached.1, "ORE_07");
+        assert_eq!(cached.2, "2.14.0");
     }
 
     #[tokio::test]
