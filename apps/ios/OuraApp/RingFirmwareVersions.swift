@@ -5,7 +5,9 @@ struct RingFirmwareVersions: View {
     let hardware: String
     let current: RingFirmware
     let published: [RingFirmware]
-    let backup: RingFirmware?
+    let battery: Int?
+    let history: FirmwareHistoryReview
+    private var backup: RingFirmware? { history.comparison?.backupVersion }
     @State private var catalog: RingFirmwareCatalog?
     @State private var showingVersions = false
     @State private var historyFailed = false
@@ -31,7 +33,8 @@ struct RingFirmwareVersions: View {
                     Text("Open Oura cannot install firmware yet. A data backup cannot restore firmware.")
                 }
                 if let target = catalog.target {
-                    FirmwareFileCheck(target: target, hardware: hardware).id(target)
+                    FirmwareChecks(current: current, target: target, hardware: hardware, battery: battery, history: history)
+                        .id(target)
                 }
             }
         }
@@ -134,15 +137,89 @@ struct RingFirmwareVersions: View {
     }
 }
 
-private struct FirmwareFileCheck: View {
+struct FirmwareHistoryReview: View {
+    let canCheckHistory: Bool
+    let comparison: RingFirmwareBackup.Comparison?
+    let comparisonError: String?
+
+    var body: some View {
+        Section("Ring history") {
+            Text(canCheckHistory ? "The app recorded a complete sync. Sync again before an update."
+                 : "Complete a sync with this ring before an update.")
+            if let comparison {
+                LabeledContent("Backup version", value: comparison.backupVersion.description)
+                LabeledContent("Missing events at last comparison", value: String(comparison.missing))
+                if comparison.missing > 0 { Text("Keep the backup and sync again.") }
+            } else {
+                Text(comparisonError ?? "No backup comparison yet. Use Compare with a backup under Ring history.")
+            }
+            Text("A backup cannot restore firmware or pairing.")
+        }
+    }
+}
+
+private struct FirmwareChecks: View {
+    let current: RingFirmware
     let target: RingFirmware
     let hardware: String
+    let battery: Int?
+    let history: FirmwareHistoryReview
+    @State private var reviewing = false
     @State private var picking = false
     @State private var files: [URL] = []
     @State private var result: RingFirmwarePackage?
     @State private var failure: String?
 
+    private var review: some View {
+        NavigationStack {
+            List {
+                Section("Ring 4") {
+                    LabeledContent("Hardware", value: hardware)
+                    LabeledContent("Last known version", value: current.description)
+                    LabeledContent("Target version", value: target.description)
+                    if let battery {
+                        LabeledContent("Last known charge", value: "\(battery)%")
+                        if battery <= 30 { Text("Charge the ring above 30% before an update.") }
+                    } else {
+                        Text("Charge unknown. Sync to check the battery.")
+                    }
+                }
+                history
+                Section("Firmware files") {
+                    if let result {
+                        Text("The filename, size and checksum match the manifest.")
+                        LabeledContent("Version", value: result.declaredVersion ?? "Not listed")
+                        LabeledContent("Hardware", value: result.declaredHardware ?? "Not listed")
+                    } else {
+                        Text(failure ?? "No file check yet. Use Check local firmware files under Device.")
+                    }
+                    Text("The app cannot verify the publisher or device compatibility.")
+                }
+                Section("Installation unavailable") {
+                    Text(target < current ? "The ring may refuse this rollback."
+                         : "We cannot confirm a return to \(current.description) after this update.")
+                    NavigationLink("Open update simulator") {
+                        FirmwareSimulationView(test: RingFirmwareSimulation(current: current, target: target))
+                    }
+                }
+            }
+            .navigationTitle("Update review")
+            .tint(Obs.ink)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { reviewing = false }
+                }
+            }
+        }
+    }
+
     var body: some View {
+        if target != current {
+            Button("Review firmware update", systemImage: "checklist") { reviewing = true }
+                .disabled(!files.isEmpty)
+                .sheet(isPresented: $reviewing) { review }
+        }
         DisclosureGroup("Check local firmware files") {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Choose the JSON manifest and its firmware file for \(target.description). The app only reads the selected files.")

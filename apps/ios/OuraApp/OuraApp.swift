@@ -1366,8 +1366,10 @@ private struct RingFirmwareView: View {
                     Text("The last known version is newer than the public list.")
                 }
             }
-            RingFirmwareVersions(serial: serial, hardware: hardware, current: current,
-                                 published: releases, backup: comparison?.backupVersion)
+            let history = FirmwareHistoryReview(canCheckHistory: canCheckHistory, comparison: comparison,
+                                                comparisonError: comparisonError)
+            RingFirmwareVersions(serial: serial, hardware: hardware, current: current, published: releases,
+                                 battery: battery, history: history)
                 .disabled(checking || preparing || selectedBackup != nil)
             ObsRule()
             Text("Ring history").font(Obs.prose(15, .medium))

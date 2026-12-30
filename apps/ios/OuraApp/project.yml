@@ -79,6 +79,7 @@ targets:
       - path: RingFirmware.swift
       - path: RingFirmwareVersions.swift
       - path: RingFirmwarePackage.swift
+      - path: RingFirmwareSimulation.swift
       - path: RingFirmwareBackup.swift
       - path: Components.swift
       - path: Reports.swift

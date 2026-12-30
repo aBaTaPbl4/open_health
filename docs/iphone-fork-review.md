@@ -47,7 +47,7 @@ The target stays available offline. A target selection never downloads a package
 **Returning to 2.6.7.** An [ORE_07 owner](https://github.com/Th0rgal/open_health/issues/70) reported this version. The public release list omits it.
 The app includes 2.6.7 as a reported version even without local history.
 An older target means a requested rollback. We found no verified 2.6.7 package or documented rollback procedure for Ring 4.
-[Ringverse](https://github.com/ringverse/protocol/blob/main/oura/BLE.md#L758) documents a possible refusal to install an older version.
+[Ringverse](https://github.com/ringverse/protocol/blob/main/oura/BLE.md#dfu-status-uint8) documents a possible refusal to install an older version.
 This does not establish whether a specific ring accepts a return from 2.14.0 to 2.6.7.
 If you must keep access to 2.6.7, keep it installed. A data backup cannot restore firmware.
 
@@ -82,6 +82,43 @@ Matching files only establish that the package agrees with the manifest.
 This does not verify the publisher, a manufacturer signature, compatibility or the right to install an older version.
 Changing the target clears the result. The app does not import, store or install the package.
 
+### Review and simulate an update
+
+```mermaid
+flowchart TD
+    A[Review the selected target] --> B[Start a simulation]
+    B -->|Rollback denied| C[Stop before transfer]
+    B --> D[Send test blocks in memory]
+    D -->|Connection lost| E[Reconnect the test ring]
+    E -->|Saved blocks match| D
+    E -->|Missing blocks| F[Stop and start a new test]
+    D -->|All blocks sent| G[Compare test data and reported version]
+    G -->|Both match| H[Simulation complete]
+    G -->|Mismatch| F
+```
+
+1. Under **Device**, choose a target that differs from the last known version.
+2. Select **Review firmware update**. Check the last charge reading, sync status, backup comparison and file checks.
+3. Select **Open update simulator**. Choose a scenario and select **Start simulation**.
+4. If the test loses its connection, select **Reconnect test ring**.
+5. To stop an active test, select **Cancel simulation**.
+
+The review uses local records. It does not check the ring in real time.
+The simulator uses 20 test blocks in memory. It never uses Bluetooth, a selected package or Apple Health.
+Closing the simulator discards the test. The app keeps the selected target.
+
+| Scenario | Expected result |
+|---|---|
+| Connection loss | The test pauses halfway. After reconnection, it verifies the saved blocks and continues. |
+| Connection loss with lost progress | The test stops when the saved blocks do not match. A new attempt starts at zero. |
+| Damaged file | All blocks arrive. The data check fails. |
+| Version did not change | The data matches. The test ring reports its original version. |
+| Rollback denied | Only an older target offers this test. The test ring refuses the request before the first block. |
+| No interruptions | Both checks pass. Only the test ring reports the new version. |
+
+[Oura](https://support.ouraring.com/hc/en-us/articles/21731516766099-Enable-Automatic-Firmware-Updates) describes automatic recovery when the ring returns to Bluetooth range during an automatic update.
+The simulator models possible outcomes. It cannot confirm recovery, transfer speed or rollback support on real hardware.
+
 ### Compatibility evidence on 30 December 2026
 
 The [protocol project](https://github.com/Th0rgal/open_oura#readme) reports live tests of pairing, authentication and event sync on Ring 3 Horizon and Ring 5.
@@ -89,9 +126,10 @@ Its Ring 4 evidence comes from individual contributors. The tests cover differen
 
 | Ring 4 firmware | Evidence from the project | Limit |
 |---|---|---|
-| 2.6.7 | A [user with ORE_07](https://github.com/Th0rgal/open_health/issues/70) reports successful pairing and sync. | No upgrade test. |
+| 2.6.7 | A [user with ORE_07](https://github.com/Th0rgal/open_health/issues/70) reports pairing and sync. [OpenRing](https://github.com/jubilant-slips/OpenRing#readme) lists a Ring 4 test on Android. | Neither report confirms a rollback. |
 | 2.8.9 | A [user with ORE_06](https://github.com/Th0rgal/open_oura/issues/18) could connect. | [History sync still failed](https://github.com/Th0rgal/open_oura/issues/18#issuecomment-6374996019) after a live pulse fix. |
 | 2.9.2 | [Oura lists battery improvements](https://support.ouraring.com/hc/en-us/articles/34036777934227-Oura-Device-Firmware-Versions). | We found no specific test in the Open Health or Open Oura repositories. |
+| 2.9.8 | [RingScope](https://github.com/adhikary97/RingScope#connect-an-oura-ring-4) tested local registration and sensor readings on an iPhone. | The ring kept its original firmware. This test cannot confirm pairing after an update. |
 | 2.10.4 | A [contributor](https://github.com/Th0rgal/open_oura/issues/8#issuecomment-7933092671) took a single oxygen reading. | No automatic overnight test. |
 | 2.11.0 | The [upstream team](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/docs/firmware-update.md) downloaded a package and checked its integrity. | No evidence of installation on the ring. |
 | 2.12.0 | A contributor tested a [separate iPhone client](https://github.com/Th0rgal/open_oura/pull/3) with ORE_06 and iOS 26. | The project closed that proposal without merging it. |
@@ -106,6 +144,8 @@ No test above demonstrates an upgrade from 2.6.7 to 2.14.0 with the original pai
 ### Before we enable installation
 
 [Oura documents its own update process](https://support.ouraring.com/hc/en-us/articles/21731516766099-Enable-Automatic-Firmware-Updates).
+The [public API](https://support.ouraring.com/hc/en-us/articles/4415266939155-The-Oura-API) covers access to ring data.
+We found no public manufacturer packages for 2.6.7, 2.9.2 or 2.14.0 in the sources above.
 The [upstream research](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/docs/firmware-update.md) does not establish a tested installation and recovery path for this ring.
 
 1. Test pairing, repeated sync and sleep data on a separate Ring 4 with 2.14.0.
@@ -218,6 +258,9 @@ See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833
 - On the simulator, we selected 2.14.0 and then 2.6.7 for a test ring on 2.12.3.
 - We selected two synthetic files in Files. The app confirmed that the filename, size and SHA-256 checksum matched the manifest.
 - After an app restart, the target remained 2.6.7. The local device record still showed 2.12.3. This test transferred no firmware.
+- The simulator tests cover all six scenarios and cancellation during transfer, connection loss and verification.
+- An iPhone UI test resumed after 10 of 20 blocks, cancelled another test and confirmed that a refused rollback sent zero blocks.
+- A second UI test selected an invalid backup. The review showed the same error as the main screen.
 - On 30 December 2026, an iPhone simulator read 2.14.0 from Oura. We cancelled one export and saved another in Files.
 - SQLite reported no errors in the saved copy. It contained both synthetic events and the original 2.6.7 version.
 - The simulator compared the saved copy with a synthetic 2.14.0 database. It detected one missing event even when both databases contained two events.
