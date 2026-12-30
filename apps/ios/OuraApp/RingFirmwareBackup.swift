@@ -20,6 +20,34 @@ enum RingFirmwareBackup {
         let missing: Int64
     }
 
+    static func recordedVersions(file: URL, serial: String) throws -> Set<RingFirmware> {
+        struct Boot: Decodable {
+            let firmware_version: String?
+        }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        let opened = sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil)
+        guard opened == SQLITE_OK, let db else { throw Failure.database(opened) }
+        // The ring reports its firmware in each decoded ring_start event (tag 65).
+        let query = "SELECT decoded_json FROM events WHERE serial = ?1 AND tag = 65 AND decoded_json IS NOT NULL"
+        let statement = try prepare(db, query, serial)
+        defer { sqlite3_finalize(statement) }
+        let decoder = JSONDecoder()
+        var versions = Set<RingFirmware>()
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let text = sqlite3_column_text(statement, 0) else { continue }
+                let data = Data(bytes: text, count: Int(sqlite3_column_bytes(statement, 0)))
+                guard let boot = try? decoder.decode(Boot.self, from: data),
+                      let version = boot.firmware_version.flatMap(RingFirmware.init) else { continue }
+                versions.insert(version)
+            case SQLITE_DONE: return versions
+            case let code: throw Failure.database(code)
+            }
+        }
+    }
+
     static func verify(file: URL, serial: String, firmware: RingFirmware) throws {
         try readBackup(file: file, serial: serial) { _, version in
             guard version == firmware else { throw Failure.staleVersion }

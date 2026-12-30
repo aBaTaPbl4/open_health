@@ -29,6 +29,7 @@ xcrun -sdk iphonesimulator swiftc \
     "$APPDIR/BLETransport.swift" "$APPDIR/RingSync.swift" "$APPDIR/ProfileSettings.swift" \
     "$APPDIR/BackgroundRingSync.swift" "$APPDIR/SyncRingIntent.swift" \
     "$APPDIR/RingFirmware.swift" "$APPDIR/RingFirmwareBackup.swift" \
+    "$APPDIR/RingFirmwareVersions.swift" \
     "$APPDIR/ModelProgress.swift" "$APPDIR/Diagnostics.swift" "$APPDIR/HealthExport.swift" "$APPDIR/DayExport.swift" "$APPDIR/WorkCoordinator.swift" \
     "$APPDIR/HeartRate.swift" "$APPDIR/RawData.swift" "$APPDIR/ResearchExport.swift" "$BUILD/CrashCatch.o" \
     -L "$XCF" -loura_core -lsqlite3 \

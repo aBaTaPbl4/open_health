@@ -1274,7 +1274,8 @@ struct RootView: View {
                                let hardware = device.hardware_id, !hardware.isEmpty,
                                let current = device.firmware.flatMap(RingFirmware.init) {
                                 if RingFirmware.isRing4(hardware) {
-                                    RingFirmwareView(serial: serial, current: current, battery: device.battery_pct, ring: ring) {
+                                    RingFirmwareView(serial: serial, hardware: hardware, current: current,
+                                                     battery: device.battery_pct, ring: ring) {
                                         showSync = true
                                     }
                                     .id([serial, hardware, current.description])
@@ -1303,12 +1304,13 @@ struct RootView: View {
 
 private struct RingFirmwareView: View {
     let serial: String
+    let hardware: String
     let current: RingFirmware
     let battery: Int?
     @ObservedObject var ring: RingSync
     let openRing: () -> Void
     @State private var checking = false
-    @State private var latest: RingFirmware?
+    @State private var releases: [RingFirmware] = []
     @State private var failed = false
     @State private var preparing = false
     @State private var backupFailed = false
@@ -1327,7 +1329,6 @@ private struct RingFirmwareView: View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
                 checking = true
-                latest = nil
                 failed = false
                 backupFailed = false
             } label: {
@@ -1338,9 +1339,9 @@ private struct RingFirmwareView: View {
                 guard checking else { return }
                 defer { checking = false }
                 do {
-                    let version = try await RingFirmwareChecker.latest()
+                    let versions = try await RingFirmwareChecker.releases()
                     guard !Task.isCancelled else { return }
-                    latest = version
+                    releases = versions
                 } catch {
                     guard !Task.isCancelled else { return }
                     dlog("firmware", "Release check failed. \(error)")
@@ -1351,21 +1352,23 @@ private struct RingFirmwareView: View {
                 .foregroundStyle(Obs.muted)
             if failed {
                 Text("Could not read the Ring 4 release list. Try again later.").foregroundStyle(Obs.bad)
-            } else if let latest {
+            } else if !checking, let latest = releases.first {
                 ObsStat(label: "latest published", value: latest.description)
                 if latest > current {
                     Text("Oura lists a newer release. We have not verified compatibility or pairing after the update.")
-                    Text("Open Oura cannot install firmware yet.")
                     if let battery, battery <= 30 {
                         Text("The last battery reading was low. Charge the ring above 30% before an update.")
                             .foregroundStyle(Obs.bad)
                     }
                 } else if latest == current {
-                    Text("Your last sync shows the latest published version.")
+                    Text("The last known version matches the latest public release.")
                 } else {
-                    Text("Your last sync shows a newer version than the public list.")
+                    Text("The last known version is newer than the public list.")
                 }
             }
+            RingFirmwareVersions(serial: serial, hardware: hardware, current: current,
+                                 published: releases, backup: comparison?.backupVersion)
+                .disabled(checking || preparing || selectedBackup != nil)
             ObsRule()
             Text("Ring history").font(Obs.prose(15, .medium))
             Text("Sync before an update. The backup includes local health records and excludes the pairing key.")

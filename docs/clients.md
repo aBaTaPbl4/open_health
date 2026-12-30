@@ -140,8 +140,9 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ### Ring 4 firmware on iPhone
 
-The [iPhone release check](iphone-fork-review.md#ring-4-firmware-updates) compares the last synced version with the public Ring 4 list.
-Only a manual check contacts Oura support. The app cannot verify update eligibility or install firmware.
+The [iPhone firmware screen](iphone-fork-review.md#ring-4-firmware-updates) lists published versions and versions from local records.
+The iPhone saves the target for each ring. Only a manual check contacts Oura support.
+The app cannot verify update eligibility, install firmware or restore a previous version.
 The web dashboard and Android app do not include this check.
 
 ### Sleep and readiness in this iPhone fork

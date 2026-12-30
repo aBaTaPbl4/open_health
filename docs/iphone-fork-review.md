@@ -5,31 +5,46 @@ We compared branch histories and inspected selected changes. The test results be
 
 ## Ring 4 firmware updates
 
-**High priority (P1). The app checks public releases. Installation remains open.**
+**High priority (P1). The app saves a target version. Installation and rollback remain unavailable.**
 
 ```mermaid
 flowchart LR
     A[Sync the ring] --> B[Read the model and version locally]
     B --> C[Check Ring 4 firmware]
     D[Oura release notes] -->|On request| C
-    C --> E[Show the published version]
+    C --> E[Show published versions]
+    E --> I[Choose a target version]
+    B --> I
+    I --> J[Save the choice on this iPhone]
     B --> F[Save a checked backup]
     F --> G[Sync after a firmware change]
     G --> H[Compare saved events with the local database]
 ```
 
 1. Complete a sync after you install this app version.
-2. Under **Device**, select **Check Ring 4 firmware**.
-3. Before any update, sync again and select **Save a checked backup** under **Ring history**.
-4. Choose **On My iPhone** in Files to keep the copy local.
-5. After a firmware change, sync again. Select **Compare with a backup** and choose the previous file.
-6. If **Recents** is empty, select **Browse > On My iPhone**.
-7. If events are missing, keep the backup. Repeat the sync and comparison before you consider a restore.
+2. Under **Device**, select **Check Ring 4 firmware** to load public releases.
+3. Select **Choose firmware version**. Check the hardware revision and the last known version.
+4. Select a version to save it as the target. Select the last known version to cancel a planned change.
+5. Before any update, sync again and select **Save a checked backup** under **Ring history**.
+6. Choose **On My iPhone** in Files to keep the copy local.
+7. After a firmware change, sync again. Select **Compare with a backup** and choose the previous file.
+8. If **Recents** is empty, select **Browse > On My iPhone**.
+9. If events are missing, keep the backup. Repeat the sync and comparison before you consider a restore.
 
 The app reads the [public release notes](https://support.ouraring.com/hc/en-us/articles/34036777934227-Oura-Device-Firmware-Versions) without an account.
 The request contains no ring details or health records. Oura can see the network address of the request.
-The app checks the first Ring 4 entry. If the page format changes, the check can fail.
+The app reads the Ring 4 section only. If the page format changes, the check can fail.
 The public list cannot confirm that a specific ring can receive an update.
+
+The app saves the target and observed versions separately for each serial number and hardware revision.
+It reads previous versions from local ring startup records and can show a version from a checked backup.
+The last known version can be old if the ring did not answer the latest firmware request.
+The target stays available offline. A target selection never downloads a package or sends a command to the ring.
+
+**Returning to 2.6.7.** An [ORE_07 owner](https://github.com/Th0rgal/open_health/issues/70) reported this version. The public release list omits it.
+The app includes 2.6.7 as a reported version even without local history.
+An older target means a requested rollback. We found no verified 2.6.7 package or documented rollback procedure for Ring 4.
+If you must keep access to 2.6.7, keep it installed. A data backup cannot restore firmware.
 
 The copy contains private data from the local database. The app checks SQLite integrity, the serial number and the firmware version.
 It also checks for a sync record and at least one event from that ring.
@@ -66,11 +81,12 @@ No test above demonstrates an upgrade from 2.6.7 to 2.14.0 with the original pai
 The [upstream research](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/docs/firmware-update.md) does not establish a tested installation and recovery path for this ring.
 
 1. Test pairing, repeated sync and sleep data on a separate Ring 4 with 2.14.0.
-2. Confirm an official package source, supported hardware revisions and the upgrade path from the installed version.
+2. Confirm an official source for the selected version and compatible hardware revisions.
 3. Verify package authenticity and integrity before transfer. Require explicit owner approval.
-4. Test interruptions and recovery on a spare ring without a factory reset.
-5. Verify the original pairing, local records and pending ring events after the upgrade.
-6. Compare Apple Health records before and after two syncs. Check for missing or duplicate samples.
+4. Check whether the manufacturer supports each direction separately, including a return to 2.6.7.
+5. Test interruptions and recovery on a spare ring without a factory reset.
+6. Verify the original pairing, local records and pending ring events after each change.
+7. Compare Apple Health records before and after two syncs. Check for missing or duplicate samples.
 
 ## What this fork uses
 
@@ -168,6 +184,9 @@ See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833
 - A second test removes five minutes of motion readings. The corresponding 300 seconds stay empty in the exported stages.
 - The test ring returns a late sleep event after it reports zero remaining bytes. The local store retains the event.
 - The firmware tests reject other ring models, unexpected responses, invalid versions and backups without matching records.
+- The version tests isolate choices by serial number and hardware revision. They ignore invalid boot records and records from other rings.
+- A simulator loaded 31 public Ring 4 releases. We selected 2.14.0 and then 2.6.7 as targets for a simulated ring on 2.12.3.
+- After an app restart, the target remained 2.6.7. The local device record still showed 2.12.3. This test transferred no firmware.
 - On 30 December 2026, an iPhone simulator read 2.14.0 from Oura. We cancelled one export and saved another in Files.
 - SQLite reported no errors in the saved copy. It contained both synthetic events and the original 2.6.7 version.
 - The simulator compared the saved copy with a synthetic 2.14.0 database. It detected one missing event even when both databases contained two events.

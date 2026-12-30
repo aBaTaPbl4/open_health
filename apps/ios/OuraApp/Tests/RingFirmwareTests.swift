@@ -6,10 +6,10 @@ final class RingFirmwareTests: XCTestCase {
     private let heading = #"<h2 id="ring4"><strong>Oura Ring 4 Firmware Versions</strong></h2>"#
     private let release = "<p><strong>2.14.0</strong> (December 18, 2026)</p>"
 
-    private func parse(_ html: String) throws -> RingFirmware {
+    private func parse(_ html: String) throws -> [RingFirmware] {
         let response = try XCTUnwrap(HTTPURLResponse(url: RingFirmwareChecker.page, statusCode: 200,
             httpVersion: nil, headerFields: ["Content-Type": "text/html; charset=utf-8"]))
-        return try RingFirmwareChecker.version(data: Data(html.utf8), response: response)
+        return try RingFirmwareChecker.versions(data: Data(html.utf8), response: response)
     }
 
     func testComparesAllThreeNumbers() throws {
@@ -33,16 +33,19 @@ final class RingFirmwareTests: XCTestCase {
         }
     }
 
-    func testSelectsFirstRing4ReleaseOnly() throws {
+    func testSelectsAllRing4ReleasesOnly() throws {
         let other = "<h2>Oura Ring 5 Firmware Versions</h2><p><strong>9.9.9</strong></p>"
-        let html = other + heading + "\n " + release + "<p><strong>2.13.3</strong></p>" + other
-        XCTAssertEqual(try parse(html).description, "2.14.0")
+        let older = "<p><strong>2.9.2\u{a0}</strong></p><p><strong>2.12.15 </strong></p>"
+        let html = other + heading + "\n " + release + older + release + other
+        XCTAssertEqual(try parse(html).map(\.description), ["2.14.0", "2.12.15", "2.9.2"])
+        XCTAssertEqual(try parse(heading + release + "<hr/>" + older).map(\.description), ["2.14.0"])
     }
 
     func testRejectsMissingOrChangedReleaseWithoutSkippingToOlderEntries() {
         for html in [release, heading, heading + "<h2>Other</h2>" + release,
                      heading + "<p><strong>Unknown</strong></p>" + release,
-                     heading + "<p><strong>2.15</strong></p>" + release] {
+                     heading + "<p><strong>2.15</strong></p>" + release,
+                     heading + release + "<p><strong>2.6.7-beta</strong></p>"] {
             XCTAssertThrowsError(try parse(html))
         }
     }
@@ -54,8 +57,66 @@ final class RingFirmwareTests: XCTestCase {
         for (url, status, type) in [(page, 403, "text/html"), (other, 200, "text/html"), (page, 200, "text/plain")] {
             let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status,
                 httpVersion: nil, headerFields: ["Content-Type": type]))
-            XCTAssertThrowsError(try RingFirmwareChecker.version(data: body, response: response))
+            XCTAssertThrowsError(try RingFirmwareChecker.versions(data: body, response: response))
         }
+    }
+
+    func testRemembersTargetsAcrossVersionChangesForOnlyTheSameRing() throws {
+        let name = "FirmwareTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let original = try XCTUnwrap(RingFirmware("2.6.7"))
+        let update = try XCTUnwrap(RingFirmware("2.14.0"))
+        let intermediate = try XCTUnwrap(RingFirmware("2.9.2"))
+        var catalog = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: original, defaults: defaults)
+        catalog.record([])
+        catalog.published = [update, intermediate]
+        XCTAssertEqual(catalog.choices, [update, intermediate, original])
+        XCTAssertEqual(catalog.target.change(from: original), .same)
+        catalog.select(intermediate)
+        XCTAssertEqual(catalog.target.change(from: original), .upgrade)
+
+        var after = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: update, defaults: defaults)
+        after.record([update])
+        XCTAssertEqual(after.target, intermediate)
+        XCTAssertEqual(after.previous, [original, update])
+        XCTAssertFalse(after.published.contains(original))
+        XCTAssertEqual(after.source(for: original), "Recorded for this ring")
+        after.select(original)
+        XCTAssertEqual(after.target.change(from: update), .rollback)
+        let reopened = RingFirmwareCatalog(serial: "S1", hardware: "ORE_07", current: update, defaults: defaults)
+        XCTAssertEqual(reopened.target, original)
+        for (serial, hardware) in [("S2", "ORE_07"), ("S1", "ORE_06")] {
+            var other = RingFirmwareCatalog(serial: serial, hardware: hardware, current: update, defaults: defaults)
+            XCTAssertEqual(other.target, update)
+            XCTAssertTrue(other.previous.isEmpty)
+            XCTAssertEqual(other.source(for: original), "Reported on ORE_07")
+            other.backup = original
+            XCTAssertEqual(other.source(for: original), "From the selected backup")
+            XCTAssertEqual(other.choices.filter { $0 == original }.count, 1)
+        }
+    }
+
+    func testReadsOnlyThisRingsValidBootVersions() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertThrowsError(try RingFirmwareBackup.recordedVersions(file: file, serial: "S1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE events(serial TEXT, tag INTEGER, decoded_json TEXT);
+            INSERT INTO events VALUES
+              ('S1',65,'{"firmware_version":"2.6.7"}'), ('S1',65,'{"firmware_version":"2.6.7"}'),
+              ('S1',65,'{"firmware_version":"2.12.3"}'), ('S1',65,'{"firmware_version":"invalid"}'),
+              ('S1',65,NULL), ('S1',65,'broken'), ('S1',65,'{}'),
+              ('S1',66,'{"firmware_version":"2.0.0"}'), ('S2',65,'{"firmware_version":"2.13.3"}');
+            """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let versions = try RingFirmwareBackup.recordedVersions(file: file, serial: "S1")
+        XCTAssertEqual(versions.sorted().map(\.description), ["2.6.7", "2.12.3"])
+        XCTAssertTrue(try RingFirmwareBackup.recordedVersions(file: file, serial: "S3").isEmpty)
     }
 
     func testBackupRequiresHistoryAndSyncForTheSameRingAndFirmware() throws {

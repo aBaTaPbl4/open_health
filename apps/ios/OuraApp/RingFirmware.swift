@@ -1,6 +1,6 @@
 import Foundation
 
-struct RingFirmware: Comparable, CustomStringConvertible {
+struct RingFirmware: Comparable, Hashable, CustomStringConvertible {
     private let parts: [UInt8]
 
     init?(_ text: String) {
@@ -20,12 +20,72 @@ struct RingFirmware: Comparable, CustomStringConvertible {
     static func isRing4(_ hardware: String) -> Bool {
         hardware.range(of: #"\A(?:KTH|ORE|JAD)_[0-9]{2}\z"#, options: .regularExpression) != nil
     }
+
+    enum Change {
+        case upgrade, same, rollback
+    }
+
+    func change(from current: Self) -> Change {
+        if self == current { return .same }
+        return self > current ? .upgrade : .rollback
+    }
+}
+
+struct RingFirmwareCatalog {
+    // An ORE_07 owner reported this version in open_health issue 70. Oura omits it from the public list.
+    static let reported = RingFirmware("2.6.7")!
+
+    let current: RingFirmware
+    let hardware: String
+    private let key: String
+    private let defaults: UserDefaults
+    private(set) var target: RingFirmware
+    private(set) var previous: Set<RingFirmware>
+    var published: [RingFirmware] = []
+    var backup: RingFirmware?
+
+    init(serial: String, hardware: String, current: RingFirmware, defaults: UserDefaults) {
+        let key = "ring.firmware.\(hardware).\(serial)"
+        self.key = key
+        self.defaults = defaults
+        self.current = current
+        self.hardware = hardware
+        target = defaults.string(forKey: key + ".target").flatMap(RingFirmware.init) ?? current
+        previous = Set((defaults.stringArray(forKey: key + ".history") ?? []).compactMap(RingFirmware.init))
+    }
+
+    mutating func record(_ versions: Set<RingFirmware>) {
+        let combined = previous.union(versions).union([current])
+        guard combined != previous else { return }
+        previous = combined
+        defaults.set(previous.sorted().map(\.description), forKey: key + ".history")
+    }
+
+    mutating func select(_ version: RingFirmware) {
+        target = version
+        defaults.set(version.description, forKey: key + ".target")
+    }
+
+    var choices: [RingFirmware] {
+        var all = previous.union(published).union([current, target, Self.reported])
+        if let backup { all.insert(backup) }
+        return all.sorted(by: >)
+    }
+
+    func source(for version: RingFirmware) -> String {
+        if version == current { return "Last known on this ring" }
+        if previous.contains(version) { return "Recorded for this ring" }
+        if version == backup { return "From the selected backup" }
+        if published.contains(version) { return "Oura release notes" }
+        if version == Self.reported { return "Reported on ORE_07" }
+        return "Saved choice"
+    }
 }
 
 final class RingFirmwareChecker: NSObject, URLSessionTaskDelegate {
     static let page = URL(string: "https://support.ouraring.com/hc/en-us/articles/34036777934227-Oura-Device-Firmware-Versions")!
 
-    static func latest() async throws -> RingFirmware {
+    static func releases() async throws -> [RingFirmware] {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -35,7 +95,7 @@ final class RingFirmwareChecker: NSObject, URLSessionTaskDelegate {
         let session = URLSession(configuration: configuration, delegate: RingFirmwareChecker(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(from: page)
-        return try version(data: data, response: response)
+        return try versions(data: data, response: response)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -45,21 +105,35 @@ final class RingFirmwareChecker: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
-    static func version(data: Data, response: URLResponse) throws -> RingFirmware {
+    static func versions(data: Data, response: URLResponse) throws -> [RingFirmware] {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url == page, http.mimeType == "text/html",
               data.count <= 512 * 1024, let html = String(data: data, encoding: .utf8) else {
             throw URLError(.badServerResponse)
         }
-        // Read only the first entry under the Ring 4 heading. Never skip an unknown release.
         let heading = #"<h2\b[^>]*>\s*(?:<strong>)?Oura Ring 4 Firmware Versions(?:</strong>)?\s*</h2>"#
-        let first = #"\s*<p>\s*<strong>\s*([0-9.]+)\s*</strong>"#
-        let pattern = try NSRegularExpression(pattern: heading + first, options: .caseInsensitive)
-        guard let match = pattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-              let range = Range(match.range(at: 1), in: html),
-              let version = RingFirmware(String(html[range])) else {
+        guard let start = html.range(of: heading, options: [.regularExpression, .caseInsensitive]) else {
             throw URLError(.cannotParseResponse)
         }
-        return version
+        let rest = html[start.upperBound...]
+        let stop = rest.range(of: #"<(?:h[1-6]|hr|/article|/section)\b"#, options: [.regularExpression, .caseInsensitive])
+        let section = String(rest[..<(stop?.lowerBound ?? rest.endIndex)]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let entry = try NSRegularExpression(pattern: #"<p\b[^>]*>\s*<strong>\s*([0-9.]+)\s*</strong>"#, options: .caseInsensitive)
+        let range = NSRange(section.startIndex..., in: section)
+        let matches = entry.matches(in: section, range: range)
+        // A new paragraph format must not make an older version look like the latest one.
+        let paragraphs = try NSRegularExpression(pattern: #"<p\b"#, options: .caseInsensitive)
+        guard matches.first?.range.location == 0,
+              matches.count == paragraphs.numberOfMatches(in: section, range: range) else {
+            throw URLError(.cannotParseResponse)
+        }
+        let versions = try matches.map { match in
+            guard let field = Range(match.range(at: 1), in: section),
+                  let version = RingFirmware(String(section[field])) else {
+                throw URLError(.cannotParseResponse)
+            }
+            return version
+        }
+        return Set(versions).sorted(by: >)
     }
 }
