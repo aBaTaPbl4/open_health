@@ -88,4 +88,56 @@ final class RingFirmwareTests: XCTestCase {
         try Data("invalid".utf8).write(to: copy)
         XCTAssertThrowsError(try RingFirmwareBackup.verify(file: copy, serial: "S1", firmware: current))
     }
+
+    func testComparesSavedEventsAcrossFirmwareVersionsWithoutChangingEitherFile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let phone = directory.appendingPathComponent("phone's history.db")
+        let backup = directory.appendingPathComponent("before.db")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(phone.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let schema = """
+            CREATE TABLE device(serial TEXT PRIMARY KEY, hardware_id TEXT, firmware TEXT);
+            CREATE TABLE sync_state(serial TEXT PRIMARY KEY, last_sync_unix INTEGER);
+            CREATE TABLE events(serial TEXT, tag INTEGER, ring_timestamp INTEGER, body BLOB,
+                decoded_json TEXT, UNIQUE(serial, tag, ring_timestamp, body));
+            INSERT INTO device VALUES ('S1','ORE_07','2.6.7'), ('S2','ORE_06','2.6.7');
+            INSERT INTO sync_state VALUES ('S1',100), ('S2',101);
+            INSERT INTO events VALUES ('S1',1,10,X'01','{}'), ('S1',1,10,X'02','{}'), ('S2',1,10,X'02','{}');
+            """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+        try exportDatabase(dbPath: phone.path, outPath: backup.path)
+        let savedData = try Data(contentsOf: backup)
+        let version = try XCTUnwrap(RingFirmware("2.14.0"))
+        func compare() throws -> RingFirmwareBackup.Comparison {
+            try RingFirmwareBackup.compare(file: backup, current: phone, serial: "S1", firmware: version)
+        }
+        XCTAssertThrowsError(try compare()) { error in
+            XCTAssertEqual(error as? RingFirmwareBackup.Failure, .staleVersion)
+        }
+        let upgrade = """
+            UPDATE device SET firmware = '2.14.0' WHERE serial = 'S1';
+            UPDATE events SET decoded_json = NULL;
+            INSERT INTO events VALUES ('S1',2,10,X'02',NULL), ('S1',1,11,X'02',NULL);
+            """
+        XCTAssertEqual(sqlite3_exec(db, upgrade, nil, nil, nil), SQLITE_OK)
+        let phoneData = try Data(contentsOf: phone)
+        let intact = try compare()
+        XCTAssertEqual(intact.backupVersion.description, "2.6.7")
+        XCTAssertEqual(intact.saved, 2)
+        XCTAssertEqual(intact.missing, 0)
+        XCTAssertEqual(try Data(contentsOf: phone), phoneData)
+
+        let remove = "DELETE FROM events WHERE serial='S1' AND tag=1 AND ring_timestamp=10 AND body=X'02'"
+        XCTAssertEqual(sqlite3_exec(db, remove, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try compare().missing, 1)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE device SET hardware_id='ORE_06'", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try compare()) { error in
+            XCTAssertEqual(error as? RingFirmwareBackup.Failure, .differentDevice)
+        }
+        XCTAssertThrowsError(try RingFirmwareBackup.compare(file: backup, current: phone, serial: "S3", firmware: version))
+        XCTAssertEqual(try Data(contentsOf: backup), savedData)
+    }
 }

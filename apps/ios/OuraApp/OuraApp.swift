@@ -1313,8 +1313,12 @@ private struct RingFirmwareView: View {
     @State private var preparing = false
     @State private var backupFailed = false
     @State private var saving = false
+    @State private var picking = false
+    @State private var selectedBackup: URL?
+    @State private var comparison: RingFirmwareBackup.Comparison?
+    @State private var comparisonError: String?
 
-    private var canExport: Bool {
+    private var canCheckHistory: Bool {
         !ring.busy && !ring.hasIncompleteSync && ring.lastSuccessfulSyncAt != nil
             && serial == ring.knownSerial
     }
@@ -1329,7 +1333,7 @@ private struct RingFirmwareView: View {
             } label: {
                 Label(checking ? "Checking releases…" : "Check Ring 4 firmware", systemImage: "arrow.clockwise")
             }
-            .disabled(checking || preparing)
+            .disabled(checking || preparing || selectedBackup != nil)
             .task(id: checking) {
                 guard checking else { return }
                 defer { checking = false }
@@ -1356,22 +1360,42 @@ private struct RingFirmwareView: View {
                         Text("The last battery reading was low. Charge the ring above 30% before an update.")
                             .foregroundStyle(Obs.bad)
                     }
-                    if !canExport {
-                        Text("Complete a sync before you save a backup.").foregroundStyle(Obs.bad)
-                    }
-                    Text("Sync before an update. The backup includes your local health records. It excludes the pairing key.")
-                    Button("Open sync", action: openRing).disabled(preparing)
-                    Button(preparing ? "Checking backup…" : "Save a checked backup") { preparing = true }
-                        .disabled(!canExport || preparing || ring.exportStatus != nil)
-                    if backupFailed {
-                        Text("Could not verify the backup. Sync your ring and try again.").foregroundStyle(Obs.bad)
-                    }
                 } else if latest == current {
                     Text("Your last sync shows the latest published version.")
                 } else {
                     Text("Your last sync shows a newer version than the public list.")
                 }
             }
+            ObsRule()
+            Text("Ring history").font(Obs.prose(15, .medium))
+            Text("Sync before an update. The backup includes local health records and excludes the pairing key.")
+            if !canCheckHistory {
+                Text("Complete a sync to save or compare a backup.").foregroundStyle(Obs.bad)
+            }
+            Button("Open sync", action: openRing).disabled(preparing || selectedBackup != nil)
+            Button(preparing ? "Checking backup…" : "Save a checked backup") { preparing = true }
+                .disabled(!canCheckHistory || preparing || ring.exportStatus != nil || selectedBackup != nil)
+            if backupFailed {
+                Text("Could not verify the backup. Sync your ring and try again.").foregroundStyle(Obs.bad)
+            }
+            Button(selectedBackup == nil ? "Compare with a backup" : "Comparing records…") {
+                comparison = nil
+                comparisonError = nil
+                picking = true
+            }
+            .disabled(!canCheckHistory || preparing || selectedBackup != nil)
+            Text("This local check leaves your data unchanged. It does not check pairing or Apple Health.")
+                .foregroundStyle(Obs.muted)
+            if let comparison {
+                ObsStat(label: "backup firmware", value: comparison.backupVersion.description)
+                if comparison.missing == 0 {
+                    Text("All \(comparison.saved) saved ring events are on this iPhone.")
+                } else {
+                    Text("Missing events on this iPhone: \(comparison.missing) of \(comparison.saved). Keep the backup and sync again.")
+                        .foregroundStyle(Obs.bad)
+                }
+            }
+            if let comparisonError { Text(comparisonError).foregroundStyle(Obs.bad) }
         }
         .font(Obs.prose(14, .regular))
         .foregroundStyle(Obs.ink)
@@ -1381,7 +1405,7 @@ private struct RingFirmwareView: View {
             guard preparing else { return }
             defer { preparing = false }
             backupFailed = false
-            guard canExport, DB.readPath() == DB.url.path,
+            guard canCheckHistory, DB.readPath() == DB.url.path,
                   let file = await ring.exportRawDatabase(to: RingFirmwareBackup.temporaryCopy) else {
                 backupFailed = true
                 return
@@ -1390,7 +1414,7 @@ private struct RingFirmwareView: View {
                 try await Task.detached(priority: .userInitiated) { [serial, current] in
                     try RingFirmwareBackup.verify(file: file, serial: serial, firmware: current)
                 }.value
-                guard !Task.isCancelled, canExport else {
+                guard !Task.isCancelled, canCheckHistory else {
                     RingFirmwareBackup.removeTemporaryCopy()
                     backupFailed = !Task.isCancelled
                     return
@@ -1404,6 +1428,44 @@ private struct RingFirmwareView: View {
         }
         .sheet(isPresented: $saving, onDismiss: RingFirmwareBackup.removeTemporaryCopy) {
             RingBackupPicker(file: RingFirmwareBackup.temporaryCopy)
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+            switch result {
+            case .success(let url): selectedBackup = url
+            case .failure(let error):
+                dlog("firmware", "Could not open the selected backup. \(error)")
+                comparisonError = "Could not open the file. Select an Open Oura backup."
+            }
+        }
+        .task(id: selectedBackup) {
+            guard let selectedBackup else { return }
+            defer { self.selectedBackup = nil }
+            let database = DB.url
+            do {
+                let result = try await Task.detached(priority: .userInitiated) { [serial, current] in
+                    try RingFirmwareBackup.compare(file: selectedBackup, current: database, serial: serial, firmware: current)
+                }.value
+                guard !Task.isCancelled else { return }
+                guard canCheckHistory else { throw RingFirmwareBackup.Failure.staleVersion }
+                comparison = result
+            } catch {
+                dlog("firmware", "History comparison failed. \(error)")
+                switch error {
+                case RingFirmwareBackup.Failure.differentDevice, RingFirmwareBackup.Failure.missingHistory:
+                    comparisonError = "No matching history. Select a backup from this ring."
+                case RingFirmwareBackup.Failure.staleVersion:
+                    comparisonError = "Ring details changed. Sync again before you compare."
+                default:
+                    comparisonError = "Could not read the records. Select an Open Oura database backup."
+                }
+            }
+        }
+        .onChange(of: ring.busy) { _, busy in
+            if busy {
+                selectedBackup = nil
+                comparison = nil
+                comparisonError = nil
+            }
         }
     }
 }
