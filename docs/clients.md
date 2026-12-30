@@ -138,6 +138,12 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ## Known gaps
 
+### Ring 4 firmware on iPhone
+
+The [iPhone release check](iphone-fork-review.md#ring-4-firmware-updates) compares the last synced version with the public Ring 4 list.
+Only a manual check contacts Oura support. The app cannot verify update eligibility or install firmware.
+The web dashboard and Android app do not include this check.
+
 ### Sleep and readiness in this iPhone fork
 
 ```mermaid
@@ -275,9 +281,8 @@ upstream clang lacks, while a distro clang ships no compiler-rt or libunwind for
   the scoreable one and explains the copy-number / structural-variant files instead of
   scoring them to noise.
 
-  *Network note:* this is the **only** outbound request in the whole app. It fetches
-  **public** PGS score *definitions* on explicit user action; the genome never leaves the
-  machine.
+  *Network note:* the dashboard downloads public PGS score definitions only when you request them.
+  The genome stays on your computer.
 
 - **Blood panel** (`/blood`): tracks lab-test markers over time, reads each against its
   reference range, and surfaces the ones worth attention with plain-language advice. The

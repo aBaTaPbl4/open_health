@@ -40,6 +40,8 @@ targets:
       - path: Core.swift
       - path: WorkCoordinator.swift
       - path: BackgroundRingSync.swift
+      - path: RingFirmware.swift
+      - path: RingFirmwareBackup.swift
       - path: Components.swift
       - path: Reports.swift
       - path: DayExport.swift

@@ -428,6 +428,28 @@ impl Transport for FfiTransport {
     }
 }
 
+async fn setup_ring_stream(client: &OuraClient<FfiTransport>) -> oura_link::Result<Option<String>> {
+    // Stream setup already requests the hardware ID. Reuse its reply to avoid another Bluetooth request.
+    let mut replies = client.transport().subscribe();
+    client.setup_app_stream().await?;
+    while let Ok(frame) = replies.try_recv() {
+        for packet in oura_protocol::protocol::Packet::parse_many(&frame) {
+            let Some(id) = oura_protocol::device::parse_product_ascii(&packet) else {
+                continue;
+            };
+            let bytes = id.as_bytes();
+            if bytes.len() == 6
+                && bytes[..3].iter().all(u8::is_ascii_uppercase)
+                && bytes[3] == b'_'
+                && bytes[4..].iter().all(u8::is_ascii_digit)
+            {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Drain one incremental range, inserting each event before checkpointing its batch.
 /// Returning `false` from either callback makes oura-link withhold the ring ACK, so a
 /// database failure can never advance the cursor past data that was not persisted.
@@ -720,8 +742,7 @@ impl RingSession {
             .await
             .map_err(|e| fail(e.to_string()))?;
         progress.on_progress("setup".into(), 0, 0);
-        client
-            .setup_app_stream()
+        let hardware_id = setup_ring_stream(&client)
             .await
             .map_err(|e| fail(e.to_string()))?;
         // Push the phone's clock to the ring so this boot logs a `time_sync` anchor.
@@ -744,7 +765,7 @@ impl RingSession {
         store
             .lock()
             .unwrap()
-            .upsert_device(&serial, None, info.as_ref())
+            .upsert_device(&serial, hardware_id.as_deref(), info.as_ref())
             .map_err(|e| storage_failure("upsert_device", e, 0))?;
         let cursor = store
             .lock()
@@ -1132,6 +1153,55 @@ mod raw_event_tests {
         let mut out = vec![0x11, 0x06, events_received, 0x00];
         out.extend_from_slice(&bytes_left.to_le_bytes());
         out
+    }
+
+    #[tokio::test]
+    async fn ring_four_metadata_survives_a_version_change_without_an_extra_request() {
+        struct Ring {
+            tx: broadcast::Sender<Vec<u8>>,
+            reads: AtomicU32,
+        }
+        impl BleWriter for Ring {
+            fn write(&self, data: Vec<u8>) {
+                let reply = match data[0] {
+                    0x18 => {
+                        assert_eq!(data, oura_protocol::protocol::product::HARDWARE);
+                        self.reads.fetch_add(1, Ordering::SeqCst);
+                        b"\x19\x07\x00ORE_07".to_vec()
+                    }
+                    0x16 => vec![0x17, 1, 0],
+                    0x08 => {
+                        let version = match self.reads.load(Ordering::SeqCst) {
+                            1 => [2, 6, 7],
+                            2 => [2, 14, 0],
+                            _ => panic!("Unexpected hardware request"),
+                        };
+                        let mut reply = vec![0x09, 18, 2, 1, 0];
+                        reply.extend(version);
+                        reply.resize(20, 0);
+                        reply
+                    }
+                    _ => panic!("Unexpected command"),
+                };
+                self.tx.send(reply).unwrap();
+            }
+        }
+        let (tx, _) = broadcast::channel(16);
+        let ring = Arc::new(Ring { tx: tx.clone(), reads: AtomicU32::new(0) });
+        let client = OuraClient::new(FfiTransport { tx, writer: ring.clone() });
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_device("S1", None, None).unwrap();
+        store.set_cursor("S1", 42).unwrap();
+        for version in ["2.6.7", "2.14.0"] {
+            let hardware = setup_ring_stream(&client).await.unwrap();
+            let info = client.firmware().await.unwrap();
+            store.upsert_device("S1", hardware.as_deref(), Some(&info)).unwrap();
+            let device = store.device_info().unwrap().unwrap();
+            assert_eq!(device.1, "ORE_07");
+            assert_eq!(device.2, version);
+            assert_eq!(store.cursor("S1").unwrap(), 42);
+        }
+        assert_eq!(ring.reads.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

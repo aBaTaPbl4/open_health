@@ -258,6 +258,7 @@ struct SleepDebtSummary: Codable {
 }
 struct Device: Codable {
     var serial: String?; var firmware: String?
+    var hardware_id: String?
     var battery_pct: Int?
     var battery_v: Double?
     var battery_recorded: String?

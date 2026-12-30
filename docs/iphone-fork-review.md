@@ -5,15 +5,54 @@ We compared branch histories and inspected selected changes. The test results be
 
 ## Ring 4 firmware updates
 
-**High priority (P1) · Planned**
+**High priority (P1). The app checks public releases. Installation remains open.**
 
-Open Oura shows the installed firmware version under **Device**. It cannot install updates yet.
-The goal is to install official Ring 4 firmware from the iPhone without the Oura app or a subscription.
+```mermaid
+flowchart LR
+    A[Sync the ring] --> B[Read the model and version locally]
+    B --> C[Check Ring 4 firmware]
+    D[Oura release notes] -->|On request| C
+    C --> E{Newer version listed?}
+    E -->|Yes| F[Offer a checked backup]
+    E -->|No| G[Show the comparison]
+```
 
-- Check for compatible releases without sending health data or the ring serial number.
-- Verify the source and integrity of each update. Require the owner's confirmation before installation.
-- Test interrupted updates and recovery without a factory reset.
-- Verify that the ring stays paired and retains unsynced data. Check Apple Health for missing or duplicate entries.
+1. Complete a sync after you install this app version.
+2. Under **Device**, select **Check Ring 4 firmware**.
+3. If Oura lists a newer version, sync again before you select **Save a checked backup**.
+4. Choose **On My iPhone** in Files to keep the copy local.
+
+The app reads the [public release notes](https://support.ouraring.com/hc/en-us/articles/34036777934227-Oura-Device-Firmware-Versions) without an account.
+The request contains no ring details or health records. Oura can see the network address of the request.
+The app checks the first Ring 4 entry. If the page format changes, the check can fail.
+The public list cannot confirm that a specific ring can receive an update.
+
+The copy contains private data from the local database. The app checks SQLite integrity, the serial number and the firmware version.
+It also checks for a sync record and at least one event from that ring.
+The copy excludes the pairing key and records that remain only on the ring.
+The app removes the temporary copy when you close Files. If the app stops early, it removes the copy at the next launch.
+The existing **Your ring > Export data** action also works offline.
+
+### Compatibility evidence on 30 December 2026
+
+| Evidence | Limit |
+|---|---|
+| Oura lists 2.14.0 for Ring 4, dated 18 December 2026. | Oura gives no Open Oura compatibility statement. |
+| The [protocol test](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/crates/oura-protocol/src/events.rs#L1647-L1655) uses a real Ring 4 boot record from 2.12.3. | It does not cover 2.14.0. |
+| Our synthetic Bluetooth test reads 2.6.7 and 2.14.0 in sequence. The local sync position stays the same. | It does not test pairing or a real firmware transfer. |
+| [Upstream issue 70](https://github.com/Th0rgal/open_health/issues/70) asks about this upgrade. | We found no confirmation of a successful transition. |
+
+### Before we enable installation
+
+[Oura documents its own update process](https://support.ouraring.com/hc/en-us/articles/21731516766099-Enable-Automatic-Firmware-Updates).
+The [upstream research](https://github.com/Th0rgal/open_oura/blob/ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f/docs/firmware-update.md) does not establish a tested installation and recovery path for this ring.
+
+1. Test pairing, repeated sync and sleep data on a separate Ring 4 with 2.14.0.
+2. Confirm an official package source, supported hardware revisions and the upgrade path from the installed version.
+3. Verify package authenticity and integrity before transfer. Require explicit owner approval.
+4. Test interruptions and recovery on a spare ring without a factory reset.
+5. Verify the original pairing, local records and pending ring events after the upgrade.
+6. Compare Apple Health records before and after two syncs. Check for missing or duplicate samples.
 
 ## What this fork uses
 
@@ -110,6 +149,9 @@ See [Apple alarm triggers](https://support.apple.com/guide/shortcuts/apd932ff833
 - The iOS simulator test uses eight synthetic hours. It checks 960 intervals, HealthKit sample duration, oxygen and readiness.
 - A second test removes five minutes of motion readings. The corresponding 300 seconds stay empty in the exported stages.
 - The test ring returns a late sleep event after it reports zero remaining bytes. The local store retains the event.
+- The firmware tests reject other ring models, unexpected responses, invalid versions and backups without matching records.
+- On 30 December 2026, an iPhone simulator read 2.14.0 from Oura. We cancelled one export and saved another in Files.
+- SQLite reported no errors in the saved copy. It contained both synthetic events and the original 2.6.7 version.
 - Actual Bluetooth timing, alarm triggers and Ring 4 behavior after battery loss still require a physical device.
 - The motion test uses three synthetic packet pairs. It checks nine output rows with eleven finite values each.
 - The standard iPhone build excludes the external motion decoder. The test does not establish compatibility with a specific Ring 4.

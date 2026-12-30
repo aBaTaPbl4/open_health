@@ -1269,6 +1269,21 @@ struct RootView: View {
                             ObsStat(label: "synced",
                                     value: s.device.flatMap { d in d.synced.map { "\($0) \(d.synced_hm ?? "")" } } ?? "–")
                         }
+                        if let device = s.device {
+                            if let serial = device.serial, !serial.isEmpty, serial != "unknown", serial == ring.knownSerial,
+                               let hardware = device.hardware_id, !hardware.isEmpty,
+                               let current = device.firmware.flatMap(RingFirmware.init) {
+                                if RingFirmware.isRing4(hardware) {
+                                    RingFirmwareView(serial: serial, current: current, battery: device.battery_pct, ring: ring) {
+                                        showSync = true
+                                    }
+                                    .id([serial, hardware, current.description])
+                                }
+                            } else {
+                                Text("Sync your ring to identify its model and firmware before a release check.")
+                                    .font(Obs.prose(14, .regular)).foregroundStyle(Obs.muted)
+                            }
+                        }
                         if !deviceAlerts.isEmpty {
                             DisclosureGroup("Recording alerts (14 days)") {
                                 RingAlertList(alerts: deviceAlerts).padding(.top, 8)
@@ -1284,6 +1299,123 @@ struct RootView: View {
                 .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 24)
             }
     }
+}
+
+private struct RingFirmwareView: View {
+    let serial: String
+    let current: RingFirmware
+    let battery: Int?
+    @ObservedObject var ring: RingSync
+    let openRing: () -> Void
+    @State private var checking = false
+    @State private var latest: RingFirmware?
+    @State private var failed = false
+    @State private var preparing = false
+    @State private var backupFailed = false
+    @State private var saving = false
+
+    private var canExport: Bool {
+        !ring.busy && !ring.hasIncompleteSync && ring.lastSuccessfulSyncAt != nil
+            && serial == ring.knownSerial
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                checking = true
+                latest = nil
+                failed = false
+                backupFailed = false
+            } label: {
+                Label(checking ? "Checking releases…" : "Check Ring 4 firmware", systemImage: "arrow.clockwise")
+            }
+            .disabled(checking || preparing)
+            .task(id: checking) {
+                guard checking else { return }
+                defer { checking = false }
+                do {
+                    let version = try await RingFirmwareChecker.latest()
+                    guard !Task.isCancelled else { return }
+                    latest = version
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    dlog("firmware", "Release check failed. \(error)")
+                    failed = true
+                }
+            }
+            Text("This check reads support.ouraring.com. It sends no ring details or health data.")
+                .foregroundStyle(Obs.muted)
+            if failed {
+                Text("Could not read the Ring 4 release list. Try again later.").foregroundStyle(Obs.bad)
+            } else if let latest {
+                ObsStat(label: "latest published", value: latest.description)
+                if latest > current {
+                    Text("Oura lists a newer release. We have not verified compatibility or pairing after the update.")
+                    Text("Open Oura cannot install firmware yet.")
+                    if let battery, battery <= 30 {
+                        Text("The last battery reading was low. Charge the ring above 30% before an update.")
+                            .foregroundStyle(Obs.bad)
+                    }
+                    if !canExport {
+                        Text("Complete a sync before you save a backup.").foregroundStyle(Obs.bad)
+                    }
+                    Text("Sync before an update. The backup includes your local health records. It excludes the pairing key.")
+                    Button("Open sync", action: openRing).disabled(preparing)
+                    Button(preparing ? "Checking backup…" : "Save a checked backup") { preparing = true }
+                        .disabled(!canExport || preparing || ring.exportStatus != nil)
+                    if backupFailed {
+                        Text("Could not verify the backup. Sync your ring and try again.").foregroundStyle(Obs.bad)
+                    }
+                } else if latest == current {
+                    Text("Your last sync shows the latest published version.")
+                } else {
+                    Text("Your last sync shows a newer version than the public list.")
+                }
+            }
+        }
+        .font(Obs.prose(14, .regular))
+        .foregroundStyle(Obs.ink)
+        .tint(Obs.trace)
+        .fixedSize(horizontal: false, vertical: true)
+        .task(id: preparing) {
+            guard preparing else { return }
+            defer { preparing = false }
+            backupFailed = false
+            guard canExport, DB.readPath() == DB.url.path,
+                  let file = await ring.exportRawDatabase(to: RingFirmwareBackup.temporaryCopy) else {
+                backupFailed = true
+                return
+            }
+            do {
+                try await Task.detached(priority: .userInitiated) { [serial, current] in
+                    try RingFirmwareBackup.verify(file: file, serial: serial, firmware: current)
+                }.value
+                guard !Task.isCancelled, canExport else {
+                    RingFirmwareBackup.removeTemporaryCopy()
+                    backupFailed = !Task.isCancelled
+                    return
+                }
+                saving = true
+            } catch {
+                dlog("firmware", "Backup check failed. \(error)")
+                RingFirmwareBackup.removeTemporaryCopy()
+                backupFailed = true
+            }
+        }
+        .sheet(isPresented: $saving, onDismiss: RingFirmwareBackup.removeTemporaryCopy) {
+            RingBackupPicker(file: RingFirmwareBackup.temporaryCopy)
+        }
+    }
+}
+
+private struct RingBackupPicker: UIViewControllerRepresentable {
+    let file: URL
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 }
 
 /// Which build is actually on this phone. A sideloaded app has no App Store version
@@ -1344,6 +1476,7 @@ struct BuildStamp: View {
 struct OuraApp: App {
     init() {
         DiagStore.shared.bootstrap()
+        RingFirmwareBackup.removeTemporaryCopy()
         BackgroundRingSync.shared.register()
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             OpenOuraShortcuts.updateAppShortcutParameters()

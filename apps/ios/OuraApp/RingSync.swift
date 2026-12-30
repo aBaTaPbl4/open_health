@@ -485,6 +485,14 @@ final class RingSync: ObservableObject {
     /// for sharing (AirDrop/Files). Contains raw ring records only; the auth key
     /// lives in the Keychain and is never included. Returns nil on failure.
     func exportRawDatabase() async -> URL? {
+        let stamp = { () -> String in
+            let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmm"; return f.string(from: Date())
+        }()
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("oura-ring-\(stamp)-\(UUID().uuidString).db")
+        return await exportRawDatabase(to: out)
+    }
+
+    func exportRawDatabase(to out: URL) async -> URL? {
         guard exportStatus == nil else { return nil }
         let started = Date()
         defer { exportStatus = nil }
@@ -495,10 +503,6 @@ final class RingSync: ObservableObject {
         // alongside them (a sync in progress simply isn't in this copy yet).
         exportStatus = "Preparing database…"
         let source = DB.readPath()
-        let stamp = { () -> String in
-            let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmm"; return f.string(from: Date())
-        }()
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("oura-ring-\(stamp)-\(UUID().uuidString).db")
         let result: String? = await Task.detached {
             do { try exportDatabase(dbPath: source, outPath: out.path); return nil }
             catch { return "\(error)" }
